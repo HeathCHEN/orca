@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Bot } from '../../shared/bot-types'
-import { serviceBotTarget } from './service-bot-scope'
+import { allowsServiceBot, serviceBotTarget } from './service-bot-scope'
 
 function bot(id: string, folderWorkspaceId: string): Bot {
   return { id, folderWorkspaceId } as Bot
@@ -20,5 +20,41 @@ describe('service bot target selection', () => {
     const target = bot('b90bc61b-253c-4d3f-87a9-692e1dd9a6fd', 'shared')
     const sibling = bot('other-bot', 'shared')
     expect(serviceBotTarget([target, sibling], target.id, 'shared')).toBeUndefined()
+  })
+})
+
+function botWith(overrides: Partial<Bot>): Bot {
+  return {
+    id: 'b',
+    folderWorkspaceId: 'f',
+    paused: false,
+    firstRun: false,
+    permissionMode: 'ask',
+    members: [],
+    ...overrides
+  } as Bot
+}
+
+describe('service bot permission policy', () => {
+  it('accepts full-access only with the explicit opt-in, and keeps firstRun/connectors strict', () => {
+    const full = botWith({ permissionMode: 'full-access' })
+    expect(allowsServiceBot(full)).toBe(false)
+    expect(allowsServiceBot(full, { allowFullAccess: true })).toBe(true)
+    expect(allowsServiceBot(botWith({ permissionMode: 'ask' }))).toBe(true)
+    expect(
+      allowsServiceBot(botWith({ permissionMode: 'full-access', firstRun: true }), {
+        allowFullAccess: true
+      })
+    ).toBe(false)
+    expect(
+      allowsServiceBot(botWith({ permissionMode: 'full-access', slack: {} as Bot['slack'] }), {
+        allowFullAccess: true
+      })
+    ).toBe(false)
+    expect(
+      allowsServiceBot(botWith({ permissionMode: 'full-access', paused: true }), {
+        allowFullAccess: true
+      })
+    ).toBe(false)
   })
 })
