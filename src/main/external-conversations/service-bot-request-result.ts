@@ -43,7 +43,11 @@ export async function readServiceBotResult(
   }
   const outcome = readAgentJournalTurnOutcome(placing.turn)
   if (outcome && outcome !== 'success') {
-    return { status: 'failed' }
+    // The turn was cut short only to take a newer request: superseded is terminal, and its
+    // answer (if any) belongs to that newer turn, never to this request.
+    return placing.turn.steered === true && outcome === 'cancellation'
+      ? { status: 'superseded' }
+      : { status: 'failed' }
   }
   if (await asking(placing.itemId)) {
     return { status: 'approval_pending' }

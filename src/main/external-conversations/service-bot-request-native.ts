@@ -73,7 +73,9 @@ export function nativeServiceBotBackend(
   home: () => ServiceBotHome | null,
   assertScope: () => Promise<void>,
   mediaDir: string,
-  channel = 'Telegram'
+  channel = 'Telegram',
+  /** A request takes the place of a running turn; a listener opts out with `steer: false`. */
+  steer = true
 ): ServiceBotBackend {
   const serviceText = serviceTextFor(channel)
   const approved = (botId: string) => {
@@ -157,7 +159,8 @@ export function nativeServiceBotBackend(
         ...origin,
         ...(media.length ? { images: media } : {}),
         messageId: execution.clientMessageId,
-        beforeDelivery
+        beforeDelivery,
+        steer
       }
       const host = await requireStructuredHostUnlessShuttingDown(runtime)
       // The first request opens the one native chat; every later turn of this chat lands in it,
@@ -170,17 +173,31 @@ export function nativeServiceBotBackend(
           run
         )
       } else {
-        await startExternalBotConversation(runtime, bot, [{ kind: 'unknown' }], {
-          sessionId: execution.sessionId,
-          message: {
-            text: serviceText(text),
-            clientMessageId: execution.clientMessageId,
+        try {
+          await startExternalBotConversation(runtime, bot, [{ kind: 'unknown' }], {
+            sessionId: execution.sessionId,
+            message: {
+              text: serviceText(text),
+              clientMessageId: execution.clientMessageId,
+              run
+            },
+            beforeDelivery,
+            refuseDuringShutdown: true,
+            background: false
+          })
+        } catch (error) {
+          // A request that raced this chat's first creation must still be delivered: once the
+          // winning create commits, steer into that same conversation instead of failing it.
+          if (!beforeDelivery() || !host.deps.store.getConversation(execution.sessionId)) {
+            throw error
+          }
+          await runtimeBotChats(runtime).sendToSession(
+            execution.botId,
+            execution.sessionId,
+            serviceText(text),
             run
-          },
-          beforeDelivery,
-          refuseDuringShutdown: true,
-          background: false
-        })
+          )
+        }
       }
       return undefined
     },

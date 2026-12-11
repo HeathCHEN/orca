@@ -16,7 +16,8 @@ db.exec(\`
     stage TEXT NOT NULL, status TEXT NOT NULL, locked INTEGER NOT NULL, text TEXT,
     UNIQUE (principal, clientRequestId)
   ) STRICT;
-  CREATE UNIQUE INDEX IF NOT EXISTS service_bot_one_locked ON service_bot_requests(locked)
+  DROP INDEX IF EXISTS service_bot_one_locked;
+  CREATE INDEX IF NOT EXISTS service_bot_locked ON service_bot_requests(locked)
     WHERE locked = 1;
   CREATE INDEX IF NOT EXISTS service_bot_expiry ON service_bot_requests(expiresAt)
     WHERE text IS NOT NULL;
@@ -41,13 +42,20 @@ const conversationByKey = db.prepare(
 const claimConversation = db.prepare(
   'INSERT INTO service_bot_conversations (principal, botId, sessionKey, sessionId, createdAt) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING'
 )
-const lockedRequest = db.prepare('SELECT requestId FROM service_bot_requests WHERE locked = 1')
-const lockedCount = db.prepare('SELECT COUNT(*) AS count FROM service_bot_requests WHERE locked = 1')
+// Admission counts conversations, not requests: a steer joins one conversation's turn instead
+// of starting another agent, so two requests in that conversation are still one running turn.
+const lockedCount = db.prepare('SELECT COUNT(DISTINCT sessionId) AS count FROM service_bot_requests WHERE locked = 1')
 const lockedSession = db.prepare(
   'SELECT requestId FROM service_bot_requests WHERE locked = 1 AND principal = ? AND botId = ? AND sessionKey = ? AND sessionId = ?'
 )
+const otherLockedSession = db.prepare(
+  'SELECT requestId FROM service_bot_requests WHERE locked = 1 AND sessionId = ? AND requestId <> ?'
+)
+const otherLiveLocked = db.prepare(
+  'SELECT requestId FROM service_bot_requests WHERE locked = 1 AND sessionId = ? AND requestId <> ? AND finishBy > ?'
+)
 const expiredLockedRows = db.prepare(\`
-  SELECT principal, botId, sessionKey, sessionId FROM service_bot_requests
+  SELECT requestId, principal, botId, sessionKey, sessionId FROM service_bot_requests
     WHERE locked = 1 AND finishBy <= ?
 \`)
 const retireConversation = db.prepare(\`
@@ -73,6 +81,8 @@ const lapse = (timestamp, keptSessions) => {
     keptSessions !== undefined && keptSessions !== null ? new Set(keptSessions) : null
   for (const row of expiredLockedRows.all(timestamp)) {
     if (!kept || kept.has(row.sessionId)) continue
+    // A newer request steering into this conversation still owns it: its live turn keeps the mapping.
+    if (otherLiveLocked.get(row.sessionId, row.requestId, timestamp)) continue
     retireConversation.run(row.principal, row.botId, row.sessionKey, row.sessionId)
   }
   lapseExpired.run(timestamp)
@@ -102,7 +112,7 @@ const operations = {
     lapse(timestamp, keptSessions)
     return lockedCount.get().count
   },
-  claim: ({ inputs, principal, clientRequestId, botId, sessionKey, expectedSessionId, candidateSessionId, timestamp, keptSessions }) => {
+  claim: ({ inputs, principal, clientRequestId, botId, sessionKey, expectedSessionId, candidateSessionId, timestamp, keptSessions, steer }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
     // A lapse in this same serialized operation may retire the conversation the caller resolved.
@@ -113,13 +123,24 @@ const operations = {
       // Never insert a row that would run in a session the lapse just retired.
       return { inserted: false, sessionId: finalSessionId, retry: true }
     }
-    const inserted = claim.run(...inputs).changes === 1
+    const existing = byClient.get(principal, clientRequestId)
+    if (!existing && steer === false) {
+      // Steering off keeps the old rule: a request already running in this conversation answers busy.
+      const locked = lockedSession.get(principal, botId, sessionKey, finalSessionId)
+      if (locked) {
+        return { inserted: false, sessionId: finalSessionId, blocked: locked.requestId }
+      }
+    }
+    const inserted = existing ? false : claim.run(...inputs).changes === 1
     const row = byClient.get(principal, clientRequestId)
     return {
       inserted,
       sessionId: finalSessionId,
       row,
-      blocked: row ? undefined : lockedRequest.get()?.requestId
+      blocked:
+        row || steer !== false
+          ? undefined
+          : lockedSession.get(principal, botId, sessionKey, finalSessionId)?.requestId
     }
   },
   client: ({ principal, key, timestamp, keptSessions }) => {
@@ -174,7 +195,9 @@ const operations = {
       row.status === 'timed_out' &&
       keptSessions !== undefined &&
       keptSessions !== null &&
-      !keptSessions.includes(row.sessionId)
+      !keptSessions.includes(row.sessionId) &&
+      // Another locked turn still steering in this conversation holds the mapping.
+      !otherLockedSession.get(row.sessionId, row.requestId)
     ) {
       retireConversation.run(row.principal, row.botId, row.sessionKey, row.sessionId)
     }

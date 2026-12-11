@@ -20,6 +20,9 @@ export type BotRunFields = {
   quoted?: AgentJournalMessageItem['quoted']
   /** The prompt's message id; an automation run's is derived from the run so a restart finds its turn. */
   messageId?: string
+  /** Deliver now instead of queueing behind a running turn: the external listener's steer. Absent
+   *  keeps the chat's normal queue, so only a listener that opted in (default on) steers. */
+  steer?: boolean
   /** Asked synchronously right before the prompt is sent; false withdraws it. */
   beforeDelivery?: () => boolean
   /** The chat's journal took the prompt, so it runs even if the run's launch limit ends now. */
