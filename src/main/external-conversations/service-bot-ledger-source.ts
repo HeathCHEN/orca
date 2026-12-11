@@ -51,13 +51,6 @@ const lockedSession = db.prepare(
 const otherLockedSession = db.prepare(
   'SELECT requestId FROM service_bot_requests WHERE locked = 1 AND sessionId = ? AND requestId <> ?'
 )
-const otherLiveLocked = db.prepare(
-  'SELECT requestId FROM service_bot_requests WHERE locked = 1 AND sessionId = ? AND requestId <> ? AND finishBy > ?'
-)
-const expiredLockedRows = db.prepare(\`
-  SELECT requestId, principal, botId, sessionKey, sessionId FROM service_bot_requests
-    WHERE locked = 1 AND finishBy <= ?
-\`)
 const retireConversation = db.prepare(\`
   DELETE FROM service_bot_conversations
     WHERE principal = ? AND botId = ? AND sessionKey = ? AND sessionId = ?
@@ -70,21 +63,10 @@ const lapseExpired = db.prepare(\`
   UPDATE service_bot_requests SET locked = 0, status = 'timed_out'
     WHERE locked = 1 AND finishBy <= ?
 \`)
-const lapse = (timestamp, keptSessions) => {
-  // An expired execution whose native outcome is unproven must not hand its conversation to
-  // the next request: retire the mapping first, so a late turn cannot join a newer one. A writer
-  // the terminal host kept alive is the exception: it is still running its turn, so its mapping
-  // stays and the next request queues in the same conversation instead of starting a second agent.
-  // An unknown kept set (the host is not ready yet) is treated like "may be kept" and only
-  // unlocks the expired rows: retiring then could delete a live writer's mapping.
-  const kept =
-    keptSessions !== undefined && keptSessions !== null ? new Set(keptSessions) : null
-  for (const row of expiredLockedRows.all(timestamp)) {
-    if (!kept || kept.has(row.sessionId)) continue
-    // A newer request steering into this conversation still owns it: its live turn keeps the mapping.
-    if (otherLiveLocked.get(row.sessionId, row.requestId, timestamp)) continue
-    retireConversation.run(row.principal, row.botId, row.sessionKey, row.sessionId)
-  }
+const lapse = (timestamp) => {
+  // Expiring a turn only releases its slot. Whether its conversation mapping is retired is the
+  // liveness probe's call in settle/resolve: a live (or unknown) conversation keeps the mapping so
+  // the next request steers into it instead of cold-starting a second agent.
   lapseExpired.run(timestamp)
 }
 const advance = db.prepare(\`
@@ -103,24 +85,25 @@ const operations = {
   ready: ({ timestamp, keptSessions }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
-    lapse(timestamp, keptSessions)
+    lapse(timestamp)
     return true
   },
   locked: ({ timestamp, keptSessions }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
-    lapse(timestamp, keptSessions)
+    lapse(timestamp)
     return lockedCount.get().count
   },
   claim: ({ inputs, principal, clientRequestId, botId, sessionKey, expectedSessionId, candidateSessionId, timestamp, keptSessions, steer }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
-    // A lapse in this same serialized operation may retire the conversation the caller resolved.
-    lapse(timestamp, keptSessions)
+    // A lapse in this same serialized operation may release an expired request in this
+    // conversation; the mapping itself stays unless the liveness probe proves it is gone.
+    lapse(timestamp)
     claimConversation.run(principal, botId, sessionKey, candidateSessionId, timestamp)
     const finalSessionId = conversationByKey.get(principal, botId, sessionKey).sessionId
     if (finalSessionId !== expectedSessionId) {
-      // Never insert a row that would run in a session the lapse just retired.
+      // Never insert a row that would run in a session the caller did not resolve.
       return { inserted: false, sessionId: finalSessionId, retry: true }
     }
     const existing = byClient.get(principal, clientRequestId)
@@ -146,19 +129,19 @@ const operations = {
   client: ({ principal, key, timestamp, keptSessions }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
-    lapse(timestamp, keptSessions)
+    lapse(timestamp)
     return byClient.get(principal, key)
   },
   request: ({ key, timestamp, keptSessions }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
-    lapse(timestamp, keptSessions)
+    lapse(timestamp)
     return byRequest.get(key)
   },
-  lapse: ({ timestamp, keptSessions }) => {
+  lapse: ({ timestamp }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
-    lapse(timestamp, keptSessions)
+    lapse(timestamp)
     return true
   },
   retire: ({ principal, botId, sessionKey, sessionId, timestamp }) => {
@@ -172,7 +155,7 @@ const operations = {
   resolve: ({ principal, botId, sessionKey, sessionId, timestamp, keptSessions }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
-    lapse(timestamp, keptSessions)
+    lapse(timestamp)
     const existed = conversationByKey.get(principal, botId, sessionKey) !== undefined
     claimConversation.run(principal, botId, sessionKey, sessionId, timestamp)
     const finalSessionId = conversationByKey.get(principal, botId, sessionKey).sessionId
@@ -183,16 +166,17 @@ const operations = {
     }
   },
   advance: ({ key, from, to }) => advance.run(to, key, from).changes === 1,
-  settle: ({ key, status, text, unlock, timestamp, keptSessions }) => {
+  settle: ({ key, status, text, unlock, timestamp, keptSessions, live }) => {
     settle.run(timestamp, text, timestamp, status, unlock ? 1 : 0, key)
     const row = byRequest.get(key)
-    // A timed-out execution has no trustworthy native end: fence the conversation now so no
-    // later request can be placed behind a turn that may still run. A kept writer is still
-    // running that turn, so its mapping stays and a later request queues in the same session.
-    // Unknown (undefined/null) also keeps the mapping.
+    // A timed-out execution retires its conversation only when the liveness probe proved the
+    // native conversation is gone (missing / deathEvidence). A live or unknown conversation keeps
+    // its mapping, so the next request steers into the still-warm session instead of cold-starting
+    // a second agent. A kept writer is the same exception it always was.
     if (
       row &&
       row.status === 'timed_out' &&
+      live === false &&
       keptSessions !== undefined &&
       keptSessions !== null &&
       !keptSessions.includes(row.sessionId) &&

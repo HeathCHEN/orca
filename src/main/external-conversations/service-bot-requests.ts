@@ -100,10 +100,27 @@ const ID = /^[a-zA-Z0-9_-]{1,128}$/
 const TOKEN = /^Bearer ([A-Za-z0-9_-]{43})$/
 const SHA256 = /^[a-f0-9]{64}$/
 const START_MS = 30_000
-const EXECUTION_MS = 120_000
+/** A cold dsh start can exceed two minutes on a loaded host, so the default turn budget is 300s. */
+export const DEFAULT_SERVICE_BOT_FINISH_MS = 300_000
 const RETENTION_MS = 24 * 60 * 60 * 1_000
 const NATIVE_READ_MS = 1800
 const digest = (input: string) => createHash('sha256').update(input, 'utf8').digest('hex')
+
+/**
+ * The service-bot turn budget (`finishBy = claim + this`). Operators raise it when a cold agent
+ * start can take longer than the default; the listener's result read must be configured no lower.
+ */
+export function serviceBotFinishMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.ORCA_SERVICE_BOT_FINISH_MS
+  if (raw === undefined || raw === '') {
+    return DEFAULT_SERVICE_BOT_FINISH_MS
+  }
+  const parsed = Number(raw)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error('ORCA_SERVICE_BOT_FINISH_MS must be a positive integer')
+  }
+  return parsed
+}
 
 function isRequestBody(value: unknown): value is RequestBody {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -200,12 +217,26 @@ export function serviceBotRequests(
   steer = true
 ) {
   const ledger = serviceBotLedger(path)
+  const finishMs = serviceBotFinishMs()
   const keptSessions = async (): Promise<readonly string[] | null> => {
     try {
       return backend.keptSessions ? await backend.keptSessions() : null
     } catch {
       // Unknown: never let a failed probe turn into "no kept writers".
       return null
+    }
+  }
+  // Liveness, not "kept across a runtime replacement": a timed-out turn whose native conversation
+  // is still readable keeps its mapping so the next request steers into it instead of cold-starting.
+  // Unknown (no probe / probe failed) also keeps the mapping: only proved death retires it.
+  const sessionLive = async (sessionId: string): Promise<boolean | undefined> => {
+    if (!backend.sessionAcceptsTurn) {
+      return undefined
+    }
+    try {
+      return await backend.sessionAcceptsTurn(sessionId)
+    } catch {
+      return undefined
     }
   }
   let closed = false
@@ -244,7 +275,8 @@ export function serviceBotRequests(
     key: string,
     status: Exclude<ServiceBotRow['status'], 'pending'>,
     unlock: boolean,
-    text: string | null = null
+    text: string | null = null,
+    live?: boolean
   ) =>
     ledger.execute<ServiceBotRow>({
       kind: 'settle',
@@ -252,6 +284,7 @@ export function serviceBotRequests(
       status,
       unlock,
       text,
+      live,
       timestamp: now(),
       keptSessions: await keptSessions()
     })
@@ -305,14 +338,14 @@ export function serviceBotRequests(
     if (!reconcile && row.expiresAt <= now()) return error('expired')
     if (!row.locked || row.stage === 'claimed') return projection(row)
     if (row.status === 'pending' && now() >= row.finishBy) {
-      row = await settle(requestId, 'timed_out', false)
+      row = await settle(requestId, 'timed_out', false, null, await sessionLive(row.sessionId))
       if (!authorized()) return error('forbidden')
     }
     const observed = await observeResult(backend, row)
     if (!authorized()) return error('forbidden')
     if (!reconcile && row.expiresAt <= now()) return error('expired')
     if (row.status === 'pending' && now() >= row.finishBy) {
-      row = await settle(requestId, 'timed_out', false)
+      row = await settle(requestId, 'timed_out', false, null, await sessionLive(row.sessionId))
       if (!authorized()) return error('forbidden')
     }
     if (!observed) return projection(row)
@@ -378,7 +411,7 @@ export function serviceBotRequests(
       })
     // Lazy fencing: a mapping whose native conversation can no longer accept a turn (for example,
     // one opened by a runtime process this one replaced) is retired before the claim, so the first
-    // request after a restart does not wait out the 120s execution budget.
+    // request after a restart does not wait out the turn budget.
     const resolveAliveSession = async () => {
       let resolved = await resolveSession()
       if (resolved.existed && !resolved.locked && backend.sessionAcceptsTurn) {
@@ -433,7 +466,7 @@ export function serviceBotRequests(
             execution.fingerprint,
             payloadDigest,
             startBy,
-            started + EXECUTION_MS,
+            started + finishMs,
             started + RETENTION_MS
           ]
         })
