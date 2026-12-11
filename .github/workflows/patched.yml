@@ -1,0 +1,52 @@
+name: patched build
+
+# Verifies our fork's service-bot patch stack. Runs on the release line and on
+# feature branches when this workflow file is present in the pushed tree
+# (cut new scb/* branches from the current release/1.4.302 head, or merge it in
+# first). No secrets: install, typecheck and the 42 targeted tests only.
+on:
+  push:
+    branches:
+      - 'scb/**'
+      - 'release/**'
+  pull_request:
+    branches:
+      - 'scb/**'
+      - 'release/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patched-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: tsc + service-bot tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Same pinned pnpm (12.18.0) as package.json's packageManager field.
+      - name: Set up pinned pnpm
+        uses: ./.github/actions/setup-pnpm
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck (tsc, all projects)
+        run: pnpm run typecheck:tsc
+
+      - name: Service-bot tests (42)
+        run: pnpm exec vitest run src/main/external-conversations/service-bot-requests.test.ts src/main/external-conversations/service-bot-scope.test.ts src/main/external-conversations/service-bot-socket.test.ts
