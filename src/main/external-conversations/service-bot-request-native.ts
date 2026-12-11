@@ -15,14 +15,15 @@ import type { ServiceBotBackend } from './service-bot-requests'
 
 /** The host operator pins both the bot and its dedicated data workspace. */
 export type ServiceBotHome = { botId: string; folderWorkspaceId: string }
-const serviceText = (text: string) => `External Telegram message passed by CloseCat:\n\n${text}`
+// The channel is metadata only; the native conversation must start with the user's own text.
+const serviceTextFor = (_channel: string) => (text: string) => text
 const origin = { externalService: true } as const
 
 type ServiceBotMedia = { path: string }
 
 /** The chat's attachments live under its own private service-bot directory, beside the ledger. */
-export function serviceBotMediaDirectory(profilePath: string): string {
-  return join(profilePath, 'service-bot', 'media')
+export function serviceBotMediaDirectory(stateDirectory: string): string {
+  return join(stateDirectory, 'media')
 }
 
 function decodeImage(base64: string): { bytes: Buffer; extension: string } | null {
@@ -71,8 +72,10 @@ export function nativeServiceBotBackend(
   runtime: OrcaRuntimeService,
   home: () => ServiceBotHome | null,
   assertScope: () => Promise<void>,
-  mediaDir: string
+  mediaDir: string,
+  channel = 'Telegram'
 ): ServiceBotBackend {
+  const serviceText = serviceTextFor(channel)
   const approved = (botId: string) => {
     const route = home()
     if (!route || route.botId !== botId || !runtime.bots.enabled()) {
@@ -86,6 +89,38 @@ export function nativeServiceBotBackend(
       )
   }
   return {
+    keptSessions: async () => {
+      try {
+        const host = await requireStructuredHostUnlessShuttingDown(runtime)
+        return host.deps.store
+          .listRecords()
+          .map((record) => record.sessionId)
+          .filter((sessionId) => host.deps.store.replacedRuntime?.(sessionId)?.kept === true)
+      } catch {
+        // Unknown, not empty: a host that is not ready yet must not make the ledger retire a
+        // mapping a kept writer may still own.
+        return null
+      }
+    },
+    sessionAcceptsTurn: async (sessionId) => {
+      let host: Awaited<ReturnType<typeof requireStructuredHostUnlessShuttingDown>>
+      try {
+        host = await requireStructuredHostUnlessShuttingDown(runtime)
+      } catch {
+        // An unavailable or shutting-down host is not evidence that the conversation is dead.
+        return true
+      }
+      // A writer kept alive across the replaced runtime is the same agent still running its turn:
+      // nothing ended, so prior death evidence must not fence it.
+      const replaced = host.deps.store.replacedRuntime?.(sessionId)
+      if (replaced?.kept === true) return true
+      const record = host.deps.store.getConversation(sessionId)
+      if (!record) return false
+      if (record.ownerObservation?.deathEvidence) return false
+      // A conversation opened by a runtime this process replaced cannot accept a new turn unless
+      // its writer was kept alive; fencing it here avoids a first-request 120s timeout.
+      return !replaced
+    },
     fingerprint: (sessionId, text, images) =>
       agentSessionSendBodyFingerprint(
         sessionId,
