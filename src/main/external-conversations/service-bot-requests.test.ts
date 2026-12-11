@@ -71,7 +71,19 @@ function fixture() {
   const fingerprint = vi
     .fn<ServiceBotBackend['fingerprint']>()
     .mockReturnValue('body-fingerprint')
-  const backend: ServiceBotBackend = { start, result, fingerprint }
+  let accepts = true
+  const sessionAcceptsTurn = vi
+    .fn<NonNullable<ServiceBotBackend['sessionAcceptsTurn']>>()
+    .mockImplementation(async () => accepts)
+  let kept: string[] = []
+  const keptSessions = vi.fn(async () => kept)
+  const backend: ServiceBotBackend = {
+    start,
+    result,
+    fingerprint,
+    sessionAcceptsTurn,
+    keptSessions
+  }
   return {
     make: (path: string) =>
       serviceBotRequests(
@@ -87,9 +99,17 @@ function fixture() {
       time += ms
     },
     now: () => time,
+    acceptsTurn: (value: boolean) => {
+      accepts = value
+    },
+    keepSessions: (ids: string[]) => {
+      kept = ids
+    },
+    backend,
     start,
     result,
-    fingerprint
+    fingerprint,
+    sessionAcceptsTurn
   }
 }
 const scratchLedger = () => join(mkdtempSync(join(tmpdir(), 'orca-bot-tests-')), 'requests.sqlite')
@@ -452,6 +472,277 @@ describe('service bot gateway', () => {
     expect(await result.json()).toMatchObject({ status: 'done', text: finalText })
     expect(f.start).toHaveBeenCalledTimes(1)
   })
+
+  it('fences a mapped conversation the native side reports dead before claiming it', async ({
+    onTestFinished
+  }) => {
+    const f = fixture()
+    const api = f.make(scratchLedger())
+    onTestFinished(api.close)
+    const firstId = await acceptedId(api, { ...body, clientRequestId: 'fence-1' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+    const firstSession = f.start.mock.calls[0]![0].sessionId
+    f.result.mockResolvedValue({ status: 'done', text: 'first reply' })
+    await api.result(authorization, firstId)
+    f.acceptsTurn(false)
+    await acceptedId(api, { ...body, clientRequestId: 'fence-2', text: 'after death' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
+    expect(f.sessionAcceptsTurn).toHaveBeenCalledWith(firstSession)
+    expect(f.start.mock.calls[1]![0].sessionId).not.toBe(firstSession)
+  })
+
+  it('shares a bounded admission across listeners instead of running one more agent', async ({
+    onTestFinished
+  }) => {
+    const { serviceBotAdmission } = await import('./service-bot-socket')
+    const f = fixture()
+    const admission = serviceBotAdmission(1)
+    const first = serviceBotRequests(scratchLedger(), () => grant, f.backend, f.now, admission)
+    onTestFinished(first.close)
+    admission.register(first)
+    const second = serviceBotRequests(scratchLedger(), () => grant, f.backend, f.now, admission)
+    onTestFinished(second.close)
+    admission.register(second)
+    await acceptedId(first, { ...body, clientRequestId: 'admission-1' })
+    expect(
+      await second.submit(authorization, { ...body, clientRequestId: 'admission-2' })
+    ).toMatchObject({ status: 'busy' })
+  })
+
+  it('does not fence a conversation when the native liveness probe itself is unavailable', async ({
+    onTestFinished
+  }) => {
+    const f = fixture()
+    const api = f.make(scratchLedger())
+    onTestFinished(api.close)
+    const firstId = await acceptedId(api, { ...body, clientRequestId: 'probe-1' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+    const firstSession = f.start.mock.calls[0]![0].sessionId
+    f.result.mockResolvedValue({ status: 'done', text: 'first reply' })
+    await api.result(authorization, firstId)
+    // The probe cannot tell (host unavailable): keep the conversation and let the normal
+    // timeout/data path decide, rather than fencing a possibly-live session.
+    f.sessionAcceptsTurn.mockRejectedValueOnce(new Error('host unavailable'))
+    await acceptedId(api, { ...body, clientRequestId: 'probe-2', text: 'probe failed' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
+    expect(f.start.mock.calls[1]![0].sessionId).toBe(firstSession)
+  })
+
+  it('lapses a stale locked claim before counting the shared admission', async ({
+    onTestFinished
+  }) => {
+    const path = scratchLedger()
+    const ledger = serviceBotLedger(path)
+    const stale = 1_800_000_000_000
+    await ledger.execute({
+      kind: 'claim',
+      principal: grant.principal,
+      clientRequestId: 'stale-locked',
+      botId: grant.botId,
+      sessionKey: grant.sessionKey,
+      expectedSessionId: 'stale-session',
+      candidateSessionId: 'stale-session',
+      timestamp: stale - 31_000,
+      inputs: [
+        'stale-request',
+        'stale-locked',
+        grant.principal,
+        grant.botId,
+        grant.sessionKey,
+        'stale-session',
+        'stale-op',
+        'stale-fingerprint',
+        'stale-digest',
+        stale,
+        stale + 90_000,
+        stale + 86_400_000
+      ]
+    })
+    await ledger.close()
+    const f = fixture()
+    const { serviceBotAdmission } = await import('./service-bot-socket')
+    const admission = serviceBotAdmission(1)
+    const api = serviceBotRequests(path, () => grant, f.backend, f.now, admission)
+    onTestFinished(api.close)
+    admission.register(api)
+    // The stale row's startBy has passed: counting admission must lapse it, not answer busy forever.
+    await acceptedId(api, { ...body, clientRequestId: 'after-stale' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+  })
+
+  it('never fences a conversation a live request still owns', async ({ onTestFinished }) => {
+    const f = fixture()
+    let releaseStart: () => void = () => {}
+    f.start.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseStart = resolve
+        })
+    )
+    const api = f.make(scratchLedger())
+    onTestFinished(api.close)
+    await acceptedId(api, { ...body, clientRequestId: 'owned-1' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+    f.acceptsTurn(false)
+    // B resolves A's mapping while A is still locked; the probe must not run and retire it.
+    expect(await api.submit(authorization, { ...body, clientRequestId: 'owned-2' })).toMatchObject({
+      status: 'busy'
+    })
+    expect(f.sessionAcceptsTurn).not.toHaveBeenCalled()
+    expect(f.start).toHaveBeenCalledTimes(1)
+    releaseStart()
+  })
+
+  it('lapses stale claims when the ledger becomes ready after a restart', async () => {
+    const path = scratchLedger()
+    const ledger = serviceBotLedger(path)
+    const stale = 1_800_000_000_000
+    await ledger.execute({
+      kind: 'claim',
+      principal: grant.principal,
+      clientRequestId: 'ready-stale',
+      botId: grant.botId,
+      sessionKey: grant.sessionKey,
+      expectedSessionId: 'ready-session',
+      candidateSessionId: 'ready-session',
+      timestamp: stale - 31_000,
+      inputs: [
+        'ready-request',
+        'ready-stale',
+        grant.principal,
+        grant.botId,
+        grant.sessionKey,
+        'ready-session',
+        'ready-op',
+        'ready-fingerprint',
+        'ready-digest',
+        stale,
+        stale + 90_000,
+        stale + 86_400_000
+      ]
+    })
+    await ledger.close()
+    const reopened = serviceBotLedger(path)
+    try {
+      expect(await reopened.execute({ kind: 'ready', timestamp: stale })).toBe(true)
+      expect(await reopened.execute({ kind: 'locked', timestamp: stale })).toBe(0)
+    } finally {
+      await reopened.close()
+    }
+  })
+
+  it('keeps a kept writer mapping when a timed-out settlement would retire it', async ({
+    onTestFinished
+  }) => {
+    const f = fixture()
+    const api = f.make(scratchLedger())
+    onTestFinished(api.close)
+    const firstId = await acceptedId(api, { ...body, clientRequestId: 'kept-timeout-1' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+    const firstSession = f.start.mock.calls[0]![0].sessionId
+    f.keepSessions([firstSession])
+    f.advance(120_001)
+    expect(await api.result(authorization, firstId)).toMatchObject({ status: 'timed_out' })
+    // The kept mapping survives the timeout; the next request queues in the same conversation.
+    await acceptedId(api, { ...body, clientRequestId: 'kept-timeout-2', text: 'after kept timeout' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
+    expect(f.start.mock.calls[1]![0].sessionId).toBe(firstSession)
+  })
+
+  it('keeps a kept writer mapping when ready lapses an expired locked execution', async ({
+    onTestFinished
+  }) => {
+    const path = scratchLedger()
+    const ledger = serviceBotLedger(path)
+    const stale = 1_800_000_000_000
+    const requestId = 'kept-ready-request'
+    await ledger.execute({
+      kind: 'claim',
+      principal: grant.principal,
+      clientRequestId: 'kept-ready-client',
+      botId: grant.botId,
+      sessionKey: grant.sessionKey,
+      expectedSessionId: 'kept-session',
+      candidateSessionId: 'kept-session',
+      timestamp: stale - 200_000,
+      inputs: [
+        requestId,
+        'kept-ready-client',
+        grant.principal,
+        grant.botId,
+        grant.sessionKey,
+        'kept-session',
+        'kept-ready-op',
+        'kept-ready-fingerprint',
+        'kept-ready-digest',
+        stale - 170_000,
+        stale - 80_000,
+        stale + 86_400_000
+      ]
+    })
+    expect(
+      await ledger.execute({ kind: 'advance', key: requestId, from: 'claimed', to: 'dispatched' })
+    ).toBe(true)
+    await ledger.close()
+    const f = fixture()
+    const api = serviceBotRequests(path, () => grant, f.backend, f.now)
+    onTestFinished(api.close)
+    f.keepSessions(['kept-session'])
+    await api.ready()
+    await acceptedId(api, { ...body, clientRequestId: 'after-kept-ready' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+    expect(f.start.mock.calls[0]![0].sessionId).toBe('kept-session')
+  })
+
+  it('does not retire a mapping when the kept set is unknown (host not ready)', async ({
+    onTestFinished
+  }) => {
+    const path = scratchLedger()
+    const ledger = serviceBotLedger(path)
+    const stale = 1_800_000_000_000
+    const requestId = 'unknown-kept-request'
+    await ledger.execute({
+      kind: 'claim',
+      principal: grant.principal,
+      clientRequestId: 'unknown-kept-client',
+      botId: grant.botId,
+      sessionKey: grant.sessionKey,
+      expectedSessionId: 'unknown-kept-session',
+      candidateSessionId: 'unknown-kept-session',
+      timestamp: stale - 200_000,
+      inputs: [
+        requestId,
+        'unknown-kept-client',
+        grant.principal,
+        grant.botId,
+        grant.sessionKey,
+        'unknown-kept-session',
+        'unknown-kept-op',
+        'unknown-kept-fingerprint',
+        'unknown-kept-digest',
+        stale - 170_000,
+        stale - 80_000,
+        stale + 86_400_000
+      ]
+    })
+    expect(
+      await ledger.execute({ kind: 'advance', key: requestId, from: 'claimed', to: 'dispatched' })
+    ).toBe(true)
+    await ledger.close()
+    const f = fixture()
+    const backend: ServiceBotBackend = {
+      ...f.backend,
+      keptSessions: async () => {
+        throw new Error('structured host not ready')
+      }
+    }
+    const api = serviceBotRequests(path, () => grant, backend, f.now)
+    onTestFinished(api.close)
+    await api.ready()
+    await acceptedId(api, { ...body, clientRequestId: 'after-unknown-kept' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+    expect(f.start.mock.calls[0]![0].sessionId).toBe('unknown-kept-session')
+  })
 })
 
 const execution: ServiceBotExecution = {
@@ -721,7 +1012,7 @@ it('opens one visible external conversation per scoped chat and keeps later turn
     sessionId: execution.sessionId,
     background: false,
     message: {
-      text: 'External Telegram message passed by CloseCat:\n\nfirst',
+      text: 'first',
       clientMessageId: execution.clientMessageId,
       run: { externalService: true, messageId: execution.clientMessageId }
     },
@@ -742,7 +1033,7 @@ it('opens one visible external conversation per scoped chat and keeps later turn
   expect(sendToSession).toHaveBeenCalledWith(
     grant.botId,
     execution.sessionId,
-    'External Telegram message passed by CloseCat:\n\nsecond',
+    'second',
     expect.objectContaining({ externalService: true, messageId: 'second-send' })
   )
   permitted = false
@@ -779,6 +1070,84 @@ it('verifies ownership before reading the conversation turn', async () => {
     { withoutToolOutput: true },
     { signal: undefined }
   )
+})
+
+it('treats a kept writer as alive even with prior death evidence, and a missing or replaced one as dead', async () => {
+  const folderWorkspaceId = 'dedicated-bot-workspace'
+  const bot = { id: grant.botId, folderWorkspaceId, agent: 'dsh', paused: false }
+  const runtime = {
+    bots: { enabled: () => true, list: () => [bot] }
+  } as unknown as Parameters<typeof nativeServiceBotBackend>[0]
+  const mediaDir = join(mkdtempSync(join(tmpdir(), 'orca-bot-probe-')), 'media')
+  const backend = nativeServiceBotBackend(
+    runtime,
+    () => ({ botId: grant.botId, folderWorkspaceId }),
+    async () => {},
+    mediaDir
+  )
+  const host = (store: unknown) =>
+    ({ deps: { store } }) as unknown as Awaited<
+      ReturnType<typeof requireStructuredHostUnlessShuttingDown>
+    >
+  const probe = async (store: unknown) => {
+    vi.mocked(requireStructuredHostUnlessShuttingDown).mockResolvedValueOnce(host(store))
+    return backend.sessionAcceptsTurn!.call(backend, 'probe-session')
+  }
+  const death = { kind: 'release', at: 1 }
+  expect(
+    await probe({
+      getConversation: () => ({ ownerObservation: { deathEvidence: death } }),
+      replacedRuntime: () => ({ fence: 2, kept: true })
+    })
+  ).toBe(true)
+  expect(
+    await probe({ getConversation: () => undefined, replacedRuntime: () => undefined })
+  ).toBe(false)
+  expect(
+    await probe({
+      getConversation: () => ({ ownerObservation: { deathEvidence: null } }),
+      replacedRuntime: () => ({ fence: 2 })
+    })
+  ).toBe(false)
+  expect(
+    await probe({
+      getConversation: () => ({ ownerObservation: { deathEvidence: death } }),
+      replacedRuntime: () => ({ fence: 2 })
+    })
+  ).toBe(false)
+  expect(
+    await probe({ getConversation: () => ({ ownerObservation: {} }), replacedRuntime: () => undefined })
+  ).toBe(true)
+  vi.mocked(requireStructuredHostUnlessShuttingDown).mockRejectedValueOnce(
+    new Error('structured_sessions_shutting_down')
+  )
+  expect(await backend.sessionAcceptsTurn!('probe-session')).toBe(true)
+})
+
+it('reads the kept set fresh on every call so a late kept attach is not cached away', async () => {
+  const folderWorkspaceId = 'dedicated-bot-workspace'
+  const bot = { id: grant.botId, folderWorkspaceId, agent: 'dsh', paused: false }
+  const runtime = {
+    bots: { enabled: () => true, list: () => [bot] }
+  } as unknown as Parameters<typeof nativeServiceBotBackend>[0]
+  const mediaDir = join(mkdtempSync(join(tmpdir(), 'orca-bot-kept-')), 'media')
+  let kept = false
+  const store = {
+    listRecords: () => [{ sessionId: 'late-kept' }],
+    replacedRuntime: () => (kept ? { fence: 1, kept: true } : undefined)
+  }
+  vi.mocked(requireStructuredHostUnlessShuttingDown).mockResolvedValue({
+    deps: { store }
+  } as unknown as Awaited<ReturnType<typeof requireStructuredHostUnlessShuttingDown>>)
+  const backend = nativeServiceBotBackend(
+    runtime,
+    () => ({ botId: grant.botId, folderWorkspaceId }),
+    async () => {},
+    mediaDir
+  )
+  expect(await backend.keptSessions!()).toEqual([])
+  kept = true
+  expect(await backend.keptSessions!()).toEqual(['late-kept'])
 })
 
 it('marks the first message as external and denies owner-only authority without a conversation record', () => {
