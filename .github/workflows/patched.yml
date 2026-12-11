@@ -52,8 +52,17 @@ jobs:
       - name: Build process-host types
         run: pnpm exec tsc -p src/packages/process-host/tsconfig.json
 
-      - name: Typecheck (tsc, main process)
-        run: pnpm exec tsc --noEmit -p config/tsconfig.node.json --composite false
+      - name: Runner info
+        run: |
+          nproc
+          free -m
 
       - name: Service-bot tests (42)
         run: pnpm exec vitest run src/main/external-conversations/service-bot-requests.test.ts src/main/external-conversations/service-bot-scope.test.ts src/main/external-conversations/service-bot-socket.test.ts
+
+      # Native tsc needs ~7 GiB for this project (see TYPECHECK_PROJECTS), which
+      # a 7 GiB hosted runner OOM-cancels mid-step. Use the repo's own
+      # typecheck runner: on Linux it selects the tsrs compiler, which is what
+      # upstream CI uses.
+      - name: Typecheck (tsc-compatible, main process)
+        run: node config/scripts/typecheck/project-execution/run-typecheck-projects-in-parallel.mjs --project=config/tsconfig.node.json

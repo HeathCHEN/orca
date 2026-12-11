@@ -155,11 +155,12 @@ SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
 ## 7. CI 与仓库约定
 
 - `.github/workflows/patched.yml`：push / PR 到 `release/**`、`scb/**` 时跑
-  Node 24.22.3 + `pnpm install --frozen-lockfile` + tsc + 42 项定向测试；只用只读
-  `contents: read`，无 secrets。CI 的 tsc 覆盖 `src/packages/process-host`（先编译类型）与
-  `config/tsconfig.node.json`（main 进程，即补丁触及面）；上游 `build:packages` 包装脚本对
-  单次编译有 120s 硬超时，冷启动的 2 核 runner 会超时，故 CI 直接跑 tsc。本地仍以全量
-  `pnpm run typecheck:tsc`（node+cli+web+bot-evals）为准。
+  Node 24.22.3 + `pnpm install --frozen-lockfile` + 42 项定向测试 + 类型检查；只用只读
+  `contents: read`，无 secrets。CI 的类型检查覆盖 `src/packages/process-host`（先直接编译
+  类型，绕开上游 `build:packages` 包装脚本的 120s 编译硬超时）与 `config/tsconfig.node.json`
+  （main 进程，即补丁触及面）。原生 tsc 在该项目上约需 7 GiB，托管 runner 会 OOM 取消，
+  故 CI 使用仓库自带的 typecheck runner（Linux 上自动选 tsrs，与上游 CI 一致）；
+  本地仍以全量 `pnpm run typecheck:tsc`（node+cli+web+bot-evals）为准。
 - GitHub 只运行**被推送分支里存在**的 workflow。因此 CI 文件随 `release/1.4.302` 分发；
   新建 `scb/*` feature 分支时应从 release 当前头切出（或先合入该 infra 提交），
   否则该分支上的 push 不会触发 CI。
