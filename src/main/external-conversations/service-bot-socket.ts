@@ -41,7 +41,12 @@ const Config = lazyZodSchema(() =>
      * Explicit opt-in for this listener's Bot to keep a non-ask permission mode
      * (e.g. full-access). Defaults to false; every other service-bot check stays strict.
      */
-    allowFullAccess: z.boolean().optional()
+    allowFullAccess: z.boolean().optional(),
+    /**
+     * Whether a new request may take the place of a turn already running in its conversation,
+     * instead of answering busy. Defaults to true; set false to keep the old queue-only rule.
+     */
+    steer: z.boolean().optional()
   })
 )
 
@@ -267,7 +272,8 @@ export async function startServiceBotSocket(
     () => (active && routeAvailable() ? grant : null),
     backend,
     undefined,
-    admission
+    admission,
+    config.steer !== false
   )
   admission?.register({
     lockedCount: async () => (active ? gateway.lockedCount() : 0)
