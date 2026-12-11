@@ -354,7 +354,8 @@ export async function activateBackendRuntime(
               () => (routeAvailable() ? home : null),
               () => assertServiceBotScope(config.profilePath, config.workspacePath),
               serviceBotMediaDirectory(serviceBotStateDirectory(config.profilePath, config.name)),
-              config.channel
+              config.channel,
+              config.steer !== false
             )
           }
         }
