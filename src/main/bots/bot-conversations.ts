@@ -12,6 +12,7 @@ import type { BotController } from './bot-controller'
 import type { BotWorkRecord } from './bot-work-record'
 import type { BotRequestAsker } from '../../shared/bots/bot-acts-for'
 import { connectorOpenerActsFor } from './bot-stamped-askers'
+import type { BotSessionStart } from './bot-session-start'
 
 export function botConversations(deps: {
   bots: Pick<BotController, 'enabled' | 'list'>
@@ -65,8 +66,28 @@ export function runtimeBotConversations(runtime: OrcaRuntimeService): Conversati
     bots: runtime.bots,
     ensureChat: (botId) => chats.ensure(botId, 'owner'),
     // Stamped as it is made, so whose its work is never waits on its first message being read.
-    startSession: (bot, actsFor) =>
-      startBotSession(runtime, bot, { background: true, actsFor: { actsFor } }),
+    startSession: (bot, actsFor) => startExternalBotConversation(runtime, bot, actsFor),
     botWork: runtime.botWork
   })
+}
+
+/** External callers open a background chat in the selected bot's own workspace, or a chat with a
+ *  tab when the external conversation itself is meant to be openable. */
+export function startExternalBotConversation(
+  runtime: OrcaRuntimeService,
+  bot: Bot,
+  actsFor: BotRequestAsker[],
+  options: Pick<
+    BotSessionStart,
+    'sessionId' | 'message' | 'beforeFirstMessage' | 'beforeDelivery' | 'refuseDuringShutdown'
+  > & { background?: boolean } = {}
+): Promise<string> {
+  const { background = true, ...rest } = options
+  return startBotSession(
+    runtime,
+    bot,
+    background
+      ? { ...rest, background: true, actsFor: { actsFor } }
+      : { ...rest, actsFor: { actsFor } }
+  )
 }
