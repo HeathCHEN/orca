@@ -3,7 +3,13 @@ import { spawnWorkerThread } from '../worker-threads/worker-thread-spawn'
 import { serviceBotLedgerSource } from './service-bot-ledger-source'
 
 export type Stage = 'claimed' | 'starting' | 'dispatched' | 'unknown'
-export type StoredStatus = 'done' | 'failed' | 'refused' | 'result_unavailable' | 'timed_out'
+export type StoredStatus =
+  | 'done'
+  | 'failed'
+  | 'refused'
+  | 'superseded'
+  | 'result_unavailable'
+  | 'timed_out'
 export type ServiceBotRow = {
   requestId: string
   clientRequestId: string
@@ -38,6 +44,8 @@ type Operation =
       candidateSessionId: string
       timestamp: number
       keptSessions?: readonly string[] | null
+      /** Whether a request may join a conversation whose turn is still running. */
+      steer: boolean
     }
   | ({ kind: 'client'; principal: string; keptSessions?: readonly string[] | null } & Lookup)
   | ({ kind: 'request'; keptSessions?: readonly string[] | null } & Lookup)
