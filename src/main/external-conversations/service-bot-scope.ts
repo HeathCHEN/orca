@@ -30,6 +30,20 @@ export function allowsServiceBot(bot: Bot): boolean {
   )
 }
 
+/** The one Bot a service listener serves: the configured target, and no other Bot sharing its folder. */
+export function serviceBotTarget(
+  bots: readonly Bot[],
+  botId: string,
+  folderWorkspaceId: string
+): Bot | undefined {
+  const target = bots.find(bot => bot.id === botId)
+  if (!target || target.folderWorkspaceId !== folderWorkspaceId) return undefined
+  if (bots.some(bot => bot.id !== botId && bot.folderWorkspaceId === folderWorkspaceId)) {
+    return undefined
+  }
+  return target
+}
+
 /** Checks the dedicated profile account and folder before the listener accepts service work. */
 export async function assertServiceBotScope(profile: string, workspace: string): Promise<void> {
   const home = await realpath(homedir())
