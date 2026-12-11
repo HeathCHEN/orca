@@ -307,7 +307,7 @@ export async function activateBackendRuntime(
     const { startServiceBotSocket } = await import('../external-conversations/service-bot-socket')
     const { nativeServiceBotBackend, serviceBotMediaDirectory } =
       await import('../external-conversations/service-bot-request-native')
-    const { allowsServiceBot, assertServiceBotScope } =
+    const { allowsServiceBot, assertServiceBotScope, serviceBotTarget } =
       await import('../external-conversations/service-bot-scope')
     try {
       serviceBot = await startServiceBotSocket(
@@ -321,12 +321,11 @@ export async function activateBackendRuntime(
               .requireStore()
               .getFolderWorkspaces?.()
               ?.find((entry) => entry.id === home.folderWorkspaceId)
+            const target = serviceBotTarget(bots, home.botId, home.folderWorkspaceId)
             return (
               runtime.bots.enabled() &&
-              bots.length === 1 &&
-              bots[0]?.id === home.botId &&
-              bots[0].folderWorkspaceId === home.folderWorkspaceId &&
-              allowsServiceBot(bots[0]) &&
+              target !== undefined &&
+              allowsServiceBot(target) &&
               workspace?.folderPath === config.workspacePath &&
               !workspace.connectionId
             )
