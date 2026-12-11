@@ -25,7 +25,8 @@ export type ServiceBotRow = {
 
 type Lookup = { key: string; timestamp: number }
 type Operation =
-  | { kind: 'ready' }
+  | { kind: 'ready'; timestamp: number; keptSessions?: readonly string[] | null }
+  | { kind: 'locked'; timestamp: number; keptSessions?: readonly string[] | null }
   | {
       kind: 'claim'
       inputs: (string | number)[]
@@ -36,9 +37,10 @@ type Operation =
       expectedSessionId: string
       candidateSessionId: string
       timestamp: number
+      keptSessions?: readonly string[] | null
     }
-  | ({ kind: 'client'; principal: string } & Lookup)
-  | ({ kind: 'request' } & Lookup)
+  | ({ kind: 'client'; principal: string; keptSessions?: readonly string[] | null } & Lookup)
+  | ({ kind: 'request'; keptSessions?: readonly string[] | null } & Lookup)
   | {
       kind: 'resolve'
       principal: string
@@ -46,8 +48,9 @@ type Operation =
       sessionKey: string
       sessionId: string
       timestamp: number
+      keptSessions?: readonly string[] | null
     }
-  | { kind: 'lapse'; timestamp: number }
+  | { kind: 'lapse'; timestamp: number; keptSessions?: readonly string[] | null }
   | {
       kind: 'retire'
       principal: string
@@ -64,6 +67,7 @@ type Operation =
       text: string | null
       unlock: boolean
       timestamp: number
+      keptSessions?: readonly string[] | null
     }
 
 export function serviceBotLedger(path: string) {
