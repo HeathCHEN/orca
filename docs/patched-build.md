@@ -156,7 +156,8 @@ SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
 ## 7. CI 与仓库约定
 
 - `.github/workflows/patched.yml`：push / PR 到 `release/**`、`scb/**` 时跑
-  Node 24.22.3 + `pnpm install --frozen-lockfile` + 42 项定向测试 + 类型检查；只用只读
+  Node 24.22.3 + `pnpm install --frozen-lockfile` + 定向测试（当前 45 项：42 项基线 +
+  `scb/4-steer` 新增 3 项）+ 类型检查；只用只读
   `contents: read`，无 secrets。CI 的类型检查覆盖 `src/packages/process-host`（先直接编译
   类型，绕开上游 `build:packages` 包装脚本的 120s 编译硬超时）与 `config/tsconfig.node.json`
   （main 进程，即补丁触及面）。原生 tsc 在该项目上约需 7 GiB，托管 runner 上实测会被取消
@@ -178,3 +179,72 @@ SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
    `/home/orca/.config/orca/profiles/local-default/profile-state.db*` 与 `service-bot/`，
    降级且 DB 不兼容时用备份恢复。
 3. 回退只切软链和重启；`service-bot.d/*.json`、`/run/orca-service-bot/` 账本与旧版本目录都保留。
+
+## 9. 并发构建与构建目录纪律
+
+同一 release 在同一时间只能有一条构建线，且不同线不得共用构建目录：
+
+- 每条线使用独立目录：`/root/_orca-build/<line>-<sha>`（例如 `audit-scb2-00fd689a`，
+  或 `<line>/<sha>/`），不共用 clone、`node_modules` 或 worktree；`scb/2`、`scb/4`、
+  `scb/5` 等各自独立。
+- 构建前必须确认目录属于本线：`git status` 无 WIP（仅允许 out/ 等构建产物）、
+  `git rev-parse --abbrev-ref HEAD` 与 `git rev-parse HEAD` 是本线预期的提交、
+  `git branch -vv` 和 `git reflog -5` 无陌生分支或 checkout。发现别人的分支或未提交改动时，
+  直接换新目录，**不要 reset / checkout 掉别人的改动**。
+- 构建前后记录：tag / commit / tree、`git status` 快照、tar sha256、orcad 版本；权威对比只采用
+  记录齐全、且构建期间无人改动的目录。
+- 同一 release 同一时间只允许一条线构建/推送；并行推送会 non-fast-forward，共享目录里的 WIP
+  也会被带进产物。
+- 实例（2026-12-12）：`scb/2` 的隔离重建目录 `/root/_orca-build/audit/scb2` 与 `scb/5`
+  线的 WIP 曾在同一个 clean-room 里重叠，导致一次重建产物丢失 `otherLiveLocked` 守卫
+  （tag 源码实际包含该守卫）；改用独立目录重测后，`orcad-server.js` 与 `orcad.js` 均与
+  已部署 m3 逐字节一致，剩余差异仅为构建 provenance（见构建对比记录）。
+
+## 10. scb.2 权威重建与部署对账（2026-12-12）
+
+为排除并发构建污染，`v1.4.302-scb.2`（`00fd689a2ffc…`，tree `71666a500fbe…`）在**独立**
+目录 `/root/_orca-build/audit/scb2` 从干净 clone 重建（`pnpm install --frozen-lockfile` →
+`build:mobile-web` → `build:orcad-template --targets linux-x64-glibc` → pack）：
+
+| 项 | 值 |
+|---|---|
+| 权威重建目录（留档） | `/root/_orca-build/audit/scb2` |
+| tar sha256 | `e9e2ed9afe19b04c5713c76ee339128ff4513edcca4f3bef616d3dad94875a6d` |
+| orcad 版本 | `0.1.0+f3717ce0a3da` |
+| service-bot 定向测试 | 45/45 passed（Linux） |
+| 已部署对照 | `/opt/orca/closecat-1.4.302-m3`，tar `edeccc491e9a…`，orcad `0.1.0+c540fe0503d4` |
+
+逐文件 sha256 对比：两边各 320 个文件，新增 0、删除 0、**变更 6**。其中
+`orcad/orcad-server.js`（`b30a2756…`）与 `orcad/orcad.js`（`ae387835…`）**逐字节相同**，
+即应用代码（含 `otherLiveLocked` live-turn 守卫）与部署一致。6 处差异及原因：
+
+| 文件 | 差异原因 |
+|---|---|
+| `orcad/node_modules/node-pty/build/Release/pty.node` | native addon：本机 GCC 14.2.0（BuildID `7db53486…`）vs 部署 GCC 13.3.0（`fd6607b9…`） |
+| `orcad/node_modules/node-pty/build/Release/journal-file-lock` | 同上，native/工具链 provenance |
+| `orcad/bin/orca-provider-exec` | 静态 helper：GCC 14.2.0（`7e5224b7…`）vs 13.3.0（`514aa3ff…`） |
+| `orcad/out/package.json` | 构建时写入 `git rev-parse HEAD`：本次 `00fd689a…` vs 部署构建提交 `3fe6121b…` |
+| `VERSION` | 由 orcad 产物哈希派生（含上述 native 与 `out/package.json`） |
+| `orcad/.version` | 与 `VERSION` 同源，`0.1.0+f3717ce0a3da` vs `0.1.0+c540fe0503d4` |
+
+结论：**m3 与 tag 的差异只有构建 provenance**（native 工具链/ BuildID、构建提交戳及其派生的
+版本字符串），不是代码差异。部署继续使用 m3；不覆盖 `/opt/orca/current`、不重启。
+
+### 部署构建提交 3fe6121b 的来源
+
+`m3` 的 `orcad/out/package.json` 内嵌提交 `3fe6121b1dab…`。该提交位于旧 `merged-m2` 构建线
+（父提交 `45f4dd03…`，与 `v1.4.302` 的 `e83ff258…` 无共同祖先），由 server 上的构建树
+`/root/closecat-orca-build/merged-m2/orca-1.4.302` 构建（后经 `refs/remotes/lab/scb-4-steer`
+fetch 回 `E:\localRepo\orca`）。它与已推送的 `scb/4-steer`（`9db81a37…`）产品代码逐文件相同
+（仅一个 0 字节测试文件差异）。该构建树已删除，因此 m3 的提交戳无法用当前 tag 复现，但代码级
+可复现（见上表）。
+
+### native 工具链规则
+
+从官方 tag 重建部署版时：
+
+- 统一 native 构建工具链（node-pty、journal-file-lock、provider-exec 用与部署相同的 GCC
+  版本，例如部署侧记录的 GCC 13.3.0），或明确接受并记录 provenance 差异；
+- 不要把 `VERSION` / `orcad/.version` / `out/package.json` 的哈希不一致误读成代码差异，
+  对账前先比较 `orcad-server.js` 与 `orcad.js` 的内容哈希；
+- 每次重建记录 tar sha256 与 orcad 版本，并附 `git status`/branch/HEAD 快照。
