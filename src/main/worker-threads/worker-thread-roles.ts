@@ -31,6 +31,7 @@ export type WorkerThreadRole =
   | 'orca-row-cache-checkpoint'
   | 'orca-screenshot-stitch'
   | 'orca-session-search'
+  | 'orca-service-bot-ledger'
   | 'orca-usage-scan'
   | 'orca-warp-theme-parser'
   | 'orca-workspace-space-scan'

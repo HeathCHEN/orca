@@ -6,6 +6,9 @@ const NODE_RUNTIME_INCLUDE = [
   'src/shared/agent-hook-listener/claude-session-continuation.performance.test.ts',
   // The parse cache persists through node:sqlite.
   'src/main/ai-vault/parse-cache/session-parse-cache-persistence.test.ts',
+  // The scoped bot request ledger runs node:sqlite off-thread, and uses a Unix socket.
+  'src/main/external-conversations/service-bot-requests.test.ts',
+  'src/main/external-conversations/service-bot-socket.test.ts',
   // The relay's backpressure rides on Node's fetch; Bun's fetch reads a body ahead of its reader.
   'src/main/bots/tool-relay/bot-tool-relay.test.ts',
   // Electron main's undici Request ties its signal to the caller's by WeakRef; Bun's reuses it.
