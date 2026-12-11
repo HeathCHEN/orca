@@ -296,16 +296,28 @@ export async function activateBackendRuntime(
     })
   )
   rpc.openCommittedAdmission()
+  await agentHookServer.openHeldIngress()
+  void scheduleRebootRecovery(runtime, profileStore, agentHookServer, getDaemonProvider())
+  worktreeRemovalLifetime.resume(() => runtime.finishInterruptedWorktreeRemovals())
+  sweepOrcadWorktreeTrash(profileStore, worktreeRemovalLifetime.signal)
+  const { automations } = startOrcadSchedulers(runtime, profileStore, usageClients, registerCleanup)
+  connector.connect()
+  relay.start(rpc)
+  // Start the service-bot listeners only after the kept-writer sources are reconciled
+  // (held ingress opened, connector connected, provider relay started): the first
+  // keptSessions() a listener's ready() asks for must see the real kept set, not a
+  // pre-reconcile empty one.
   const serviceBotConfig = process.env.ORCA_SERVICE_BOT_CONFIG
   let serviceBot: { close: () => Promise<void> } | null = null
   if (serviceBotConfig) {
-    const { startServiceBotSocket } = await import('../external-conversations/service-bot-socket')
+    const { serviceBotStateDirectory, startServiceBotSockets } =
+      await import('../external-conversations/service-bot-socket')
     const { nativeServiceBotBackend, serviceBotMediaDirectory } =
       await import('../external-conversations/service-bot-request-native')
     const { allowsServiceBot, assertServiceBotScope, serviceBotTarget } =
       await import('../external-conversations/service-bot-scope')
     try {
-      serviceBot = await startServiceBotSocket(
+      serviceBot = await startServiceBotSockets(
         serviceBotConfig,
         runtimeUserDataPath,
         async (config) => {
@@ -320,7 +332,7 @@ export async function activateBackendRuntime(
             return (
               runtime.bots.enabled() &&
               target !== undefined &&
-              allowsServiceBot(target) &&
+              allowsServiceBot(target, { allowFullAccess: config.allowFullAccess === true }) &&
               workspace?.folderPath === config.workspacePath &&
               !workspace.connectionId
             )
@@ -334,7 +346,8 @@ export async function activateBackendRuntime(
               runtime,
               () => (routeAvailable() ? home : null),
               () => assertServiceBotScope(config.profilePath, config.workspacePath),
-              serviceBotMediaDirectory(config.profilePath)
+              serviceBotMediaDirectory(serviceBotStateDirectory(config.profilePath, config.name)),
+              config.channel
             )
           }
         }
@@ -352,13 +365,6 @@ export async function activateBackendRuntime(
       registerCleanup(serviceBot.close)
     }
   }
-  await agentHookServer.openHeldIngress()
-  void scheduleRebootRecovery(runtime, profileStore, agentHookServer, getDaemonProvider())
-  worktreeRemovalLifetime.resume(() => runtime.finishInterruptedWorktreeRemovals())
-  sweepOrcadWorktreeTrash(profileStore, worktreeRemovalLifetime.signal)
-  const { automations } = startOrcadSchedulers(runtime, profileStore, usageClients, registerCleanup)
-  connector.connect()
-  relay.start(rpc)
   startOrcadDesktopPushService(runtime, rpc)
   console.error(`[orcad] ${describeOrcadBindExposure(bindHost)}`)
 
