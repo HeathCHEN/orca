@@ -11,6 +11,11 @@ export const MAX_SERVICE_BOT_IMAGE_BYTES = 8 * 1024 * 1024
 export const MAX_SERVICE_BOT_BODY_BYTES =
   MAX_SERVICE_BOT_TEXT_BYTES * 6 + Math.ceil((MAX_SERVICE_BOT_IMAGE_BYTES * 4) / 3) + 64 * 1024
 
+/** Shared admission across listeners; `busy` while the configured number of turns is in flight. */
+export type ServiceBotAdmission = {
+  run: <T>(work: () => Promise<T>) => Promise<{ admitted: true; value: T } | { admitted: false }>
+}
+
 export type ServiceBotGrant = {
   principal: string
   tokenSha256: string
@@ -48,6 +53,10 @@ export type ServiceBotBackend = {
     authorized: () => boolean
   ): Promise<'not_started' | void>
   result(execution: ServiceBotExecution, signal?: AbortSignal): Promise<ServiceBotResult>
+  /** Whether a mapped native conversation can accept a new turn; absent means the layer cannot tell. */
+  sessionAcceptsTurn?(sessionId: string): Promise<boolean>
+  /** Sessions whose writer the host kept alive; null means the layer cannot tell (unknown). */
+  keptSessions?(): Promise<readonly string[] | null>
 }
 
 type RequestBody = {
@@ -183,9 +192,18 @@ export function serviceBotRequests(
   path: string,
   grantForService: () => ServiceBotGrant | null,
   backend: ServiceBotBackend,
-  now = Date.now
+  now = Date.now,
+  turnAdmission?: ServiceBotAdmission
 ) {
   const ledger = serviceBotLedger(path)
+  const keptSessions = async (): Promise<readonly string[] | null> => {
+    try {
+      return backend.keptSessions ? await backend.keptSessions() : null
+    } catch {
+      // Unknown: never let a failed probe turn into "no kept writers".
+      return null
+    }
+  }
   let closed = false
   let draining = false
   let pending = 0
@@ -211,15 +229,28 @@ export function serviceBotRequests(
     if (!row || !sameGrant(grant, row)) return error('unknown')
     return row.expiresAt <= now() ? error('expired') : acceptance(row)
   }
-  const read = (key: string) =>
-    ledger.execute<ServiceBotRow | undefined>({ kind: 'request', key, timestamp: now() })
-  const settle = (
+  const read = async (key: string) =>
+    ledger.execute<ServiceBotRow | undefined>({
+      kind: 'request',
+      key,
+      timestamp: now(),
+      keptSessions: await keptSessions()
+    })
+  const settle = async (
     key: string,
     status: Exclude<ServiceBotRow['status'], 'pending'>,
     unlock: boolean,
     text: string | null = null
   ) =>
-    ledger.execute<ServiceBotRow>({ kind: 'settle', key, status, unlock, text, timestamp: now() })
+    ledger.execute<ServiceBotRow>({
+      kind: 'settle',
+      key,
+      status,
+      unlock,
+      text,
+      timestamp: now(),
+      keptSessions: await keptSessions()
+    })
 
   async function launch(
     row: ServiceBotRow,
@@ -322,67 +353,114 @@ export function serviceBotRequests(
     // can retire the conversation a moment later, so it re-checks the mapping in the same serialized
     // ledger operation and returns the final session for a bounded retry instead of inserting into
     // a retired one.
-    const resolveSession = () =>
-      ledger.execute<string>({
+    const resolveSession = async () =>
+      ledger.execute<{ sessionId: string; existed: boolean; locked: boolean }>({
         kind: 'resolve',
         principal: grant.principal,
         botId: grant.botId,
         sessionKey: body.sessionKey,
         sessionId: randomUUID(),
-        timestamp: now()
+        timestamp: now(),
+        keptSessions: await keptSessions()
       })
-    let sessionId = await resolveSession()
-    let execution: ServiceBotExecution | undefined
-    let authorized: () => boolean = () => false
-    let admission: ClaimAdmission | undefined
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const started = now()
-      const startBy = started + START_MS
-      execution = {
-        botId: grant.botId,
-        sessionId,
-        clientMessageId,
-        fingerprint: backend.fingerprint(sessionId, text, images)
-      }
-      authorized = () => now() < startBy && sameGrant(authenticated(authorization), grant)
-      admission = await ledger.execute<ClaimAdmission>({
-        kind: 'claim',
+    const retireSession = (sessionId: string) =>
+      ledger.execute<boolean>({
+        kind: 'retire',
         principal: grant.principal,
-        clientRequestId,
         botId: grant.botId,
         sessionKey: body.sessionKey,
-        expectedSessionId: sessionId,
-        candidateSessionId: randomUUID(),
-        timestamp: started,
-        inputs: [
-          requestId,
-          clientRequestId,
-          grant.principal,
-          grant.botId,
-          grant.sessionKey,
+        sessionId,
+        timestamp: now()
+      })
+    // Lazy fencing: a mapping whose native conversation can no longer accept a turn (for example,
+    // one opened by a runtime process this one replaced) is retired before the claim, so the first
+    // request after a restart does not wait out the 120s execution budget.
+    const resolveAliveSession = async () => {
+      let resolved = await resolveSession()
+      if (resolved.existed && !resolved.locked && backend.sessionAcceptsTurn) {
+        let alive = true
+        try {
+          alive = await backend.sessionAcceptsTurn(resolved.sessionId)
+        } catch {
+          // The probe could not tell; the normal timeout still fences a genuinely dead turn.
+          alive = true
+        }
+        if (!alive) {
+          await retireSession(resolved.sessionId)
+          resolved = await resolveSession()
+        }
+      }
+      return resolved.sessionId
+    }
+    const claimWork = async () => {
+      let sessionId = await resolveAliveSession()
+      let execution: ServiceBotExecution | undefined
+      let authorized: () => boolean = () => false
+      let claim: ClaimAdmission | undefined
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const started = now()
+        const startBy = started + START_MS
+        execution = {
+          botId: grant.botId,
           sessionId,
           clientMessageId,
-          execution.fingerprint,
-          payloadDigest,
-          startBy,
-          started + EXECUTION_MS,
-          started + RETENTION_MS
-        ]
-      })
-      if (admission.retry) {
-        sessionId = admission.sessionId
-        continue
+          fingerprint: backend.fingerprint(sessionId, text, images)
+        }
+        authorized = () => now() < startBy && sameGrant(authenticated(authorization), grant)
+        claim = await ledger.execute<ClaimAdmission>({
+          kind: 'claim',
+          principal: grant.principal,
+          clientRequestId,
+          botId: grant.botId,
+          sessionKey: body.sessionKey,
+          expectedSessionId: sessionId,
+          candidateSessionId: randomUUID(),
+          timestamp: started,
+          keptSessions: await keptSessions(),
+          inputs: [
+            requestId,
+            clientRequestId,
+            grant.principal,
+            grant.botId,
+            grant.sessionKey,
+            sessionId,
+            clientMessageId,
+            execution.fingerprint,
+            payloadDigest,
+            startBy,
+            started + EXECUTION_MS,
+            started + RETENTION_MS
+          ]
+        })
+        if (claim.retry) {
+          sessionId = claim.sessionId
+          continue
+        }
+        break
       }
-      if (admission.blocked && authorized()) {
-        // A client may stop reading after its own deadline. Reconcile the old turn, which may
-        // retire its conversation, then resolve again before retrying in the final session.
-        await readResult(authorization, admission.blocked, true)
-        if (!sameGrant(authenticated(authorization), grant)) return error('forbidden')
-        sessionId = await resolveSession()
-        continue
-      }
-      break
+      return { claim, execution, authorized }
     }
+    // Admission is shared across listeners: counting locked turns and claiming are one serialized
+    // step, so a full runtime answers `busy` (429) instead of starting another agent. A slow
+    // reconcile of a blocked older turn stays outside that serialized section.
+    const runClaim = async () => {
+      if (!turnAdmission) return { admitted: true as const, value: await claimWork() }
+      return turnAdmission.run(claimWork)
+    }
+    let claimed = await runClaim()
+    for (let recheck = 0; recheck < 3; recheck += 1) {
+      if (!claimed.admitted) break
+      const { claim } = claimed.value
+      if (!claim?.blocked || !sameGrant(authenticated(authorization), grant)) break
+      // A client may stop reading after its own deadline. Reconcile the old turn, which may
+      // retire its conversation, then claim again in the final session.
+      await readResult(authorization, claim.blocked, true)
+      if (!sameGrant(authenticated(authorization), grant)) break
+      claimed = await runClaim()
+    }
+    if (!claimed.admitted) return error('busy')
+    const { claim: admission, execution, authorized } = claimed.value
+    if (!sameGrant(authenticated(authorization), grant)) return error('forbidden')
     if (!admission || admission.retry || !execution) return error('busy')
     const { inserted, row } = admission
     if (inserted && row) {
@@ -404,7 +482,8 @@ export function serviceBotRequests(
       kind: 'client',
       principal: grant.principal,
       key: clientRequestId,
-      timestamp: now()
+      timestamp: now(),
+      keptSessions: await keptSessions()
     })
     return sameGrant(authenticated(authorization), grant)
       ? existing(row, grant)
@@ -412,7 +491,18 @@ export function serviceBotRequests(
   }
 
   return {
-    ready: () => ledger.execute<boolean>({ kind: 'ready' }),
+    ready: async () =>
+      ledger.execute<boolean>({
+        kind: 'ready',
+        timestamp: now(),
+        keptSessions: await keptSessions()
+      }),
+    lockedCount: async () =>
+      ledger.execute<number>({
+        kind: 'locked',
+        timestamp: now(),
+        keptSessions: await keptSessions()
+      }),
     /** Refuse new work, then wait a bounded time for admitted reads/starts to finish. */
     async drain(timeoutMs = 5_000): Promise<boolean> {
       draining = true

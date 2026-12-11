@@ -8,11 +8,11 @@ function missing(error: unknown): boolean {
   return !!error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT'
 }
 
-export function allowsServiceBot(bot: Bot): boolean {
+export function allowsServiceBot(bot: Bot, options?: { allowFullAccess?: boolean }): boolean {
   return (
     !bot.paused &&
     !bot.firstRun &&
-    bot.permissionMode === 'ask' &&
+    (bot.permissionMode === 'ask' || options?.allowFullAccess === true) &&
     !bot.slack &&
     !bot.slackApps?.length &&
     !bot.linear &&

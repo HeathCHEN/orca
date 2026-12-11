@@ -42,6 +42,10 @@ const claimConversation = db.prepare(
   'INSERT INTO service_bot_conversations (principal, botId, sessionKey, sessionId, createdAt) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING'
 )
 const lockedRequest = db.prepare('SELECT requestId FROM service_bot_requests WHERE locked = 1')
+const lockedCount = db.prepare('SELECT COUNT(*) AS count FROM service_bot_requests WHERE locked = 1')
+const lockedSession = db.prepare(
+  'SELECT requestId FROM service_bot_requests WHERE locked = 1 AND principal = ? AND botId = ? AND sessionKey = ? AND sessionId = ?'
+)
 const expiredLockedRows = db.prepare(\`
   SELECT principal, botId, sessionKey, sessionId FROM service_bot_requests
     WHERE locked = 1 AND finishBy <= ?
@@ -58,10 +62,17 @@ const lapseExpired = db.prepare(\`
   UPDATE service_bot_requests SET locked = 0, status = 'timed_out'
     WHERE locked = 1 AND finishBy <= ?
 \`)
-const lapse = (timestamp) => {
+const lapse = (timestamp, keptSessions) => {
   // An expired execution whose native outcome is unproven must not hand its conversation to
-  // the next request: retire the mapping first, so a late turn cannot join a newer one.
+  // the next request: retire the mapping first, so a late turn cannot join a newer one. A writer
+  // the terminal host kept alive is the exception: it is still running its turn, so its mapping
+  // stays and the next request queues in the same conversation instead of starting a second agent.
+  // An unknown kept set (the host is not ready yet) is treated like "may be kept" and only
+  // unlocks the expired rows: retiring then could delete a live writer's mapping.
+  const kept =
+    keptSessions !== undefined && keptSessions !== null ? new Set(keptSessions) : null
   for (const row of expiredLockedRows.all(timestamp)) {
+    if (!kept || kept.has(row.sessionId)) continue
     retireConversation.run(row.principal, row.botId, row.sessionKey, row.sessionId)
   }
   lapseExpired.run(timestamp)
@@ -79,12 +90,23 @@ const settle = db.prepare(\`
 \`)
 const forget = db.prepare('UPDATE service_bot_requests SET text = NULL WHERE expiresAt <= ? AND text IS NOT NULL')
 const operations = {
-  ready: () => true,
-  claim: ({ inputs, principal, clientRequestId, botId, sessionKey, expectedSessionId, candidateSessionId, timestamp }) => {
+  ready: ({ timestamp, keptSessions }) => {
+    forget.run(timestamp)
+    lapseUnstarted.run(timestamp)
+    lapse(timestamp, keptSessions)
+    return true
+  },
+  locked: ({ timestamp, keptSessions }) => {
+    forget.run(timestamp)
+    lapseUnstarted.run(timestamp)
+    lapse(timestamp, keptSessions)
+    return lockedCount.get().count
+  },
+  claim: ({ inputs, principal, clientRequestId, botId, sessionKey, expectedSessionId, candidateSessionId, timestamp, keptSessions }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
     // A lapse in this same serialized operation may retire the conversation the caller resolved.
-    lapse(timestamp)
+    lapse(timestamp, keptSessions)
     claimConversation.run(principal, botId, sessionKey, candidateSessionId, timestamp)
     const finalSessionId = conversationByKey.get(principal, botId, sessionKey).sessionId
     if (finalSessionId !== expectedSessionId) {
@@ -100,44 +122,60 @@ const operations = {
       blocked: row ? undefined : lockedRequest.get()?.requestId
     }
   },
-  client: ({ principal, key, timestamp }) => {
+  client: ({ principal, key, timestamp, keptSessions }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
-    lapse(timestamp)
+    lapse(timestamp, keptSessions)
     return byClient.get(principal, key)
   },
-  request: ({ key, timestamp }) => {
+  request: ({ key, timestamp, keptSessions }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
-    lapse(timestamp)
+    lapse(timestamp, keptSessions)
     return byRequest.get(key)
   },
-  lapse: ({ timestamp }) => {
+  lapse: ({ timestamp, keptSessions }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
-    lapse(timestamp)
+    lapse(timestamp, keptSessions)
     return true
   },
   retire: ({ principal, botId, sessionKey, sessionId, timestamp }) => {
     forget.run(timestamp)
     lapse(timestamp)
+    // A conversation a live request still owns is never retired out from under it.
+    if (lockedSession.get(principal, botId, sessionKey, sessionId)) return false
     retireConversation.run(principal, botId, sessionKey, sessionId)
     return true
   },
-  resolve: ({ principal, botId, sessionKey, sessionId, timestamp }) => {
+  resolve: ({ principal, botId, sessionKey, sessionId, timestamp, keptSessions }) => {
     forget.run(timestamp)
     lapseUnstarted.run(timestamp)
-    lapse(timestamp)
+    lapse(timestamp, keptSessions)
+    const existed = conversationByKey.get(principal, botId, sessionKey) !== undefined
     claimConversation.run(principal, botId, sessionKey, sessionId, timestamp)
-    return conversationByKey.get(principal, botId, sessionKey).sessionId
+    const finalSessionId = conversationByKey.get(principal, botId, sessionKey).sessionId
+    return {
+      sessionId: finalSessionId,
+      existed,
+      locked: lockedSession.get(principal, botId, sessionKey, finalSessionId) !== undefined
+    }
   },
   advance: ({ key, from, to }) => advance.run(to, key, from).changes === 1,
-  settle: ({ key, status, text, unlock, timestamp }) => {
+  settle: ({ key, status, text, unlock, timestamp, keptSessions }) => {
     settle.run(timestamp, text, timestamp, status, unlock ? 1 : 0, key)
     const row = byRequest.get(key)
     // A timed-out execution has no trustworthy native end: fence the conversation now so no
-    // later request can be placed behind a turn that may still run.
-    if (row && row.status === 'timed_out') {
+    // later request can be placed behind a turn that may still run. A kept writer is still
+    // running that turn, so its mapping stays and a later request queues in the same session.
+    // Unknown (undefined/null) also keeps the mapping.
+    if (
+      row &&
+      row.status === 'timed_out' &&
+      keptSessions !== undefined &&
+      keptSessions !== null &&
+      !keptSessions.includes(row.sessionId)
+    ) {
       retireConversation.run(row.principal, row.botId, row.sessionKey, row.sessionId)
     }
     return row
