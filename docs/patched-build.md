@@ -58,7 +58,7 @@
 | tag `v1.4.302-scb.1`     | annotated → `09724bb43c…`                  | —          | `13f2c12e…`                                | 首个 scb 发布点        |
 
 release 上的合并提交（`--no-ff`，保留来路）：`b026f816f5`（scb/1）、`41916f366b`（scb/2）、
-`09724bb43c`（scb/3）。tag 点之后 `release/1.4.302` 另有一个仓库级 infra 提交（本文件 + CI），
+`09724bb43c`（scb/3）。tag 点之后 `release/1.4.302` 另有一组仓库级 infra 提交（本文件 + CI），
 产品树不变，发布树仍以 tag `v1.4.302-scb.1`（`09724bb43c`）为准。
 
 树的独立复算（在仓库外 clean worktree 从 `v1.4.302` 重打补丁）：
@@ -81,7 +81,8 @@ v1.4.302 + merged     → 13f2c12e…  == scb/3 tree == release tree
 
 8 个 skip 来自 `service-bot-socket.test.ts` 的 `describe.skipIf(process.platform !== 'linux')`
 （Unix domain socket 语义测试只在 Linux 执行）。在 Linux（CI `ubuntu-24.04`）上这 8 个会执行，
-即目标 **42/42**。Windows 本地无法覆盖这部分，故以 CI 结果为准。
+即目标 **42/42**。Windows 本地无法覆盖这部分；Linux CI（`ubuntu-24.04`，Node 24.22.3）
+实测 **42/42 通过**。
 
 日志（仓库外构建目录）：`E:\localRepo\orca-fork-build\logs\`
 （`scb3-tsc.log`、`scb3-vitest.log`、`release-tsc.log`、`release-vitest.log`、
@@ -158,8 +159,9 @@ SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
   Node 24.22.3 + `pnpm install --frozen-lockfile` + 42 项定向测试 + 类型检查；只用只读
   `contents: read`，无 secrets。CI 的类型检查覆盖 `src/packages/process-host`（先直接编译
   类型，绕开上游 `build:packages` 包装脚本的 120s 编译硬超时）与 `config/tsconfig.node.json`
-  （main 进程，即补丁触及面）。原生 tsc 在该项目上约需 7 GiB，托管 runner 会 OOM 取消，
-  故 CI 使用仓库自带的 typecheck runner（Linux 上自动选 tsrs，与上游 CI 一致）；
+  （main 进程，即补丁触及面）。原生 tsc 在该项目上约需 7 GiB，托管 runner 上实测会被取消
+  （疑似内存压力），故 CI 使用仓库自带的 typecheck runner（Linux 上自动选 tsrs，与上游 CI
+  一致）；
   本地仍以全量 `pnpm run typecheck:tsc`（node+cli+web+bot-evals）为准。
 - GitHub 只运行**被推送分支里存在**的 workflow。因此 CI 文件随 `release/1.4.302` 分发；
   新建 `scb/*` feature 分支时应从 release 当前头切出（或先合入该 infra 提交），
