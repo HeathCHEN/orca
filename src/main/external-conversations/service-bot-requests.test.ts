@@ -16,6 +16,8 @@ import { serviceBotLedger } from './service-bot-ledger'
 import { nativeServiceBotBackend } from './service-bot-request-native'
 import { readServiceBotResult } from './service-bot-request-result'
 import {
+  DEFAULT_SERVICE_BOT_FINISH_MS,
+  serviceBotFinishMs,
   serviceBotRequests,
   type ServiceBotBackend,
   type ServiceBotExecution,
@@ -332,7 +334,7 @@ describe('service bot gateway', () => {
     await acceptedId(api)
   })
 
-  it('rotates the conversation when the running request has already expired', async ({
+  it('rotates the conversation when the expired turn was proved dead', async ({
     onTestFinished
   }) => {
     const f = fixture()
@@ -341,9 +343,10 @@ describe('service bot gateway', () => {
     const firstId = await acceptedId(api, { ...body, clientRequestId: 'race-1' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
     const firstSession = f.start.mock.calls[0]![0].sessionId
-    f.advance(120_001)
-    // An expired execution has no trustworthy native end: the newer request opens a new
-    // conversation instead of steering into the one it may still own.
+    // Only a proved-dead conversation is fenced; a live one keeps its mapping.
+    f.acceptsTurn(false)
+    f.advance(DEFAULT_SERVICE_BOT_FINISH_MS + 1)
+    // The expired turn's native conversation is gone: the newer request opens a new conversation.
     await acceptedId(api, { ...body, clientRequestId: 'race-2', text: 'after expiry' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
     expect(f.start.mock.calls[1]![0].sessionId).not.toBe(firstSession)
@@ -360,27 +363,31 @@ describe('service bot gateway', () => {
     const firstId = await acceptedId(api, { ...body, clientRequestId: 'reconcile-1' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
     const firstSession = f.start.mock.calls[0]![0].sessionId
-    f.advance(120_001)
-    // A pending reconcile read settles the expired execution timed out and retires its
-    // conversation, so the next request cannot steer into a turn that may still run.
+    f.acceptsTurn(false)
+    f.advance(DEFAULT_SERVICE_BOT_FINISH_MS + 1)
+    // A pending reconcile read expires the execution; the next request probes the mapped
+    // conversation, and only the proved-dead verdict makes it open a new one.
     f.result.mockResolvedValue({ status: 'pending' })
     expect(await api.result(authorization, firstId)).toMatchObject({ status: 'timed_out' })
     await acceptedId(api, { ...body, clientRequestId: 'reconcile-2', text: 'after reconcile' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
     expect(f.start.mock.calls[1]![0].sessionId).not.toBe(firstSession)
+    expect(f.sessionAcceptsTurn).toHaveBeenCalledWith(firstSession)
   })
 
-  it('converges a crashed native start at 120s and fences the next request into a new conversation', async ({
+  it('converges a crashed native start at the turn budget and fences the next request into a new conversation', async ({
     onTestFinished
   }) => {
     const f = fixture()
     f.start.mockRejectedValueOnce(new Error('native start failed before a chat existed'))
+    // A crashed start leaves no native conversation to probe as alive.
+    f.acceptsTurn(false)
     const api = f.make(scratchLedger())
     onTestFinished(api.close)
     const firstId = await acceptedId(api, { ...body, clientRequestId: 'crash-1' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
     expect(await api.result(authorization, firstId)).toMatchObject({ status: 'pending' })
-    f.advance(120_001)
+    f.advance(DEFAULT_SERVICE_BOT_FINISH_MS + 1)
     expect(await api.result(authorization, firstId)).toMatchObject({ status: 'timed_out' })
     // The native outcome is unknown: the same client request must never launch again.
     expect(
@@ -419,7 +426,7 @@ describe('service bot gateway', () => {
     expect(await drained).toBe(true)
   })
 
-  it('converges a lost native start at 120s and never relays its late result', async ({
+  it('converges a lost native start at the turn budget and never relays its late result', async ({
     onTestFinished
   }) => {
     const path = scratchLedger()
@@ -435,9 +442,9 @@ describe('service bot gateway', () => {
     const competing = { ...body, clientRequestId: 'tg-event-2' }
     expect(await api.submit(authorization, body)).toMatchObject({ requestId })
     expect(await api.result(authorization, requestId)).toMatchObject({ status: 'pending' })
-    f.advance(120_001)
+    f.advance(DEFAULT_SERVICE_BOT_FINISH_MS + 1)
     expect(await api.result(authorization, requestId)).toMatchObject({ status: 'timed_out' })
-    // The slot converges after 120s; the old unknown execution itself is never retried.
+    // The slot converges after the turn budget; the old unknown execution itself is never retried.
     expect(await api.submit(authorization, competing)).toMatchObject({ status: 'accepted' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
     // A newer request steers into that conversation instead of opening a second slot.
@@ -683,12 +690,93 @@ describe('service bot gateway', () => {
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
     const firstSession = f.start.mock.calls[0]![0].sessionId
     f.keepSessions([firstSession])
-    f.advance(120_001)
+    f.advance(DEFAULT_SERVICE_BOT_FINISH_MS + 1)
     expect(await api.result(authorization, firstId)).toMatchObject({ status: 'timed_out' })
     // The kept mapping survives the timeout; the next request queues in the same conversation.
     await acceptedId(api, { ...body, clientRequestId: 'kept-timeout-2', text: 'after kept timeout' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
     expect(f.start.mock.calls[1]![0].sessionId).toBe(firstSession)
+  })
+
+  it('keeps a live conversation mapping after a timeout and steers the next request into it', async ({
+    onTestFinished
+  }) => {
+    const f = fixture()
+    const api = f.make(scratchLedger())
+    onTestFinished(api.close)
+    const firstId = await acceptedId(api, { ...body, clientRequestId: 'live-timeout-1' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+    const firstSession = f.start.mock.calls[0]![0].sessionId
+    // The dsh turn is still running: the timeout only expires the request, it does not retire
+    // the conversation. The next request proves it alive and warms the same session instead of
+    // cold-starting a second agent.
+    f.advance(DEFAULT_SERVICE_BOT_FINISH_MS + 1)
+    expect(await api.result(authorization, firstId)).toMatchObject({ status: 'timed_out' })
+    await acceptedId(api, { ...body, clientRequestId: 'live-timeout-2', text: 'after live timeout' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
+    expect(f.start.mock.calls[1]![0].sessionId).toBe(firstSession)
+    expect(f.sessionAcceptsTurn).toHaveBeenCalledWith(firstSession)
+  })
+
+  it('retires a timed-out conversation only when the liveness probe proves it dead', async ({
+    onTestFinished
+  }) => {
+    const f = fixture()
+    const api = f.make(scratchLedger())
+    onTestFinished(api.close)
+    const firstId = await acceptedId(api, { ...body, clientRequestId: 'dead-timeout-1' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+    const firstSession = f.start.mock.calls[0]![0].sessionId
+    // Missing / deathEvidence: the probe proves the native conversation is gone.
+    f.acceptsTurn(false)
+    f.advance(DEFAULT_SERVICE_BOT_FINISH_MS + 1)
+    expect(await api.result(authorization, firstId)).toMatchObject({ status: 'timed_out' })
+    await acceptedId(api, { ...body, clientRequestId: 'dead-timeout-2', text: 'after death' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
+    expect(f.start.mock.calls[1]![0].sessionId).not.toBe(firstSession)
+    expect(f.sessionAcceptsTurn).toHaveBeenCalledWith(firstSession)
+  })
+
+  it('defaults finishBy to 300s and honors an explicit ORCA_SERVICE_BOT_FINISH_MS', async ({
+    onTestFinished
+  }) => {
+    const previous = process.env.ORCA_SERVICE_BOT_FINISH_MS
+    try {
+      delete process.env.ORCA_SERVICE_BOT_FINISH_MS
+      expect(serviceBotFinishMs({})).toBe(300_000)
+      const f = fixture()
+      const api = f.make(scratchLedger())
+      onTestFinished(api.close)
+      const id = await acceptedId(api, { ...body, clientRequestId: 'budget-default' })
+      await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+      f.advance(120_001)
+      expect(await api.result(authorization, id)).toMatchObject({ status: 'pending' })
+      f.advance(DEFAULT_SERVICE_BOT_FINISH_MS - 120_001 + 1)
+      expect(await api.result(authorization, id)).toMatchObject({ status: 'timed_out' })
+
+      // An explicit budget is honored by the next listener instance.
+      process.env.ORCA_SERVICE_BOT_FINISH_MS = '40000'
+      expect(serviceBotFinishMs()).toBe(40_000)
+      const explicit = fixture()
+      const shorter = explicit.make(scratchLedger())
+      onTestFinished(shorter.close)
+      const shorterId = await acceptedId(shorter, { ...body, clientRequestId: 'budget-explicit' })
+      await vi.waitFor(() => expect(explicit.start).toHaveBeenCalledTimes(1))
+      explicit.advance(39_999)
+      expect(await shorter.result(authorization, shorterId)).toMatchObject({ status: 'pending' })
+      explicit.advance(2)
+      expect(await shorter.result(authorization, shorterId)).toMatchObject({ status: 'timed_out' })
+    } finally {
+      if (previous === undefined) delete process.env.ORCA_SERVICE_BOT_FINISH_MS
+      else process.env.ORCA_SERVICE_BOT_FINISH_MS = previous
+    }
+  })
+
+  it('rejects an invalid ORCA_SERVICE_BOT_FINISH_MS instead of silently using the default', () => {
+    expect(() => serviceBotFinishMs({ ORCA_SERVICE_BOT_FINISH_MS: 'nope' })).toThrow(
+      'ORCA_SERVICE_BOT_FINISH_MS'
+    )
+    expect(() => serviceBotFinishMs({ ORCA_SERVICE_BOT_FINISH_MS: '0' })).toThrow()
   })
 
   it('keeps a kept writer mapping when ready lapses an expired locked execution', async ({
