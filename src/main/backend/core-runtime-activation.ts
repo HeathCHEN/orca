@@ -293,6 +293,63 @@ export async function activateBackendRuntime(
     })
   )
   rpc.openCommittedAdmission()
+  const serviceBotConfig = process.env.ORCA_SERVICE_BOT_CONFIG
+  let serviceBot: { close: () => Promise<void> } | null = null
+  if (serviceBotConfig) {
+    const { startServiceBotSocket } = await import('../external-conversations/service-bot-socket')
+    const { nativeServiceBotBackend, serviceBotMediaDirectory } =
+      await import('../external-conversations/service-bot-request-native')
+    const { allowsServiceBot, assertServiceBotScope } =
+      await import('../external-conversations/service-bot-scope')
+    try {
+      serviceBot = await startServiceBotSocket(
+        serviceBotConfig,
+        runtimeUserDataPath,
+        async (config) => {
+          const home = { botId: config.botId, folderWorkspaceId: config.folderWorkspaceId }
+          const routeAvailable = () => {
+            const bots = runtime.bots.list()
+            const workspace = runtime
+              .requireStore()
+              .getFolderWorkspaces?.()
+              ?.find((entry) => entry.id === home.folderWorkspaceId)
+            return (
+              runtime.bots.enabled() &&
+              bots.length === 1 &&
+              bots[0]?.id === home.botId &&
+              bots[0].folderWorkspaceId === home.folderWorkspaceId &&
+              allowsServiceBot(bots[0]) &&
+              workspace?.folderPath === config.workspacePath &&
+              !workspace.connectionId
+            )
+          }
+          if (!routeAvailable())
+            throw new Error('Service bot workspace or access policy does not match')
+          await assertServiceBotScope(config.profilePath, config.workspacePath)
+          return {
+            routeAvailable,
+            backend: nativeServiceBotBackend(
+              runtime,
+              () => (routeAvailable() ? home : null),
+              () => assertServiceBotScope(config.profilePath, config.workspacePath),
+              serviceBotMediaDirectory(config.profilePath)
+            )
+          }
+        }
+      )
+    } catch (error) {
+      // A leftover or already-served socket must not block the whole runtime from starting.
+      // Fail closed: no listener, the path is left as it was, and the reason is reported.
+      console.error(
+        '[service-bot] listener disabled:',
+        error instanceof Error ? error.message : 'unknown error'
+      )
+      serviceBot = null
+    }
+    if (serviceBot) {
+      registerCleanup(serviceBot.close)
+    }
+  }
   await agentHookServer.openHeldIngress()
   worktreeRemovalLifetime.resume(() => runtime.finishInterruptedWorktreeRemovals())
   void import('../workspaces/removal/worktree-trash')
@@ -331,7 +388,8 @@ export async function activateBackendRuntime(
     rpc,
     agentStates: () => agentHookServer.getStatusSnapshot(),
     hasStagedMigration: () => profileStore.hasStagedOrcadMigrationCatalog(),
-    automationsBusy: () => orcadSchedulersKeepHostBusy(runtime, profileStore),
+    automationsBusy: () =>
+      serviceBot !== null || orcadSchedulersKeepHostBusy(runtime, profileStore),
     emulatorsBusy: async () =>
       (await runtime.getEmulatorBridge()?.hasLiveManagedSessions()) ?? false,
     registerCleanup
