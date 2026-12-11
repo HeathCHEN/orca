@@ -41,6 +41,8 @@ type ClaimAdmission = {
 export type ServiceBotResult =
   | { status: 'pending' | 'approval_pending' }
   | { status: 'failed' | 'refused' }
+  /** Its turn was cut short only to take a newer request: terminal, never a reply and never retried. */
+  | { status: 'superseded' }
   | { status: 'result_unavailable'; settled?: true }
   | { status: 'done'; text: string }
 
@@ -193,7 +195,9 @@ export function serviceBotRequests(
   grantForService: () => ServiceBotGrant | null,
   backend: ServiceBotBackend,
   now = Date.now,
-  turnAdmission?: ServiceBotAdmission
+  turnAdmission?: ServiceBotAdmission,
+  /** A request may take the place of its conversation's running turn; false restores busy. */
+  steer = true
 ) {
   const ledger = serviceBotLedger(path)
   const keptSessions = async (): Promise<readonly string[] | null> => {
@@ -417,6 +421,7 @@ export function serviceBotRequests(
           candidateSessionId: randomUUID(),
           timestamp: started,
           keptSessions: await keptSessions(),
+          steer,
           inputs: [
             requestId,
             clientRequestId,

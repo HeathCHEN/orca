@@ -217,6 +217,52 @@ describe('service bot gateway', () => {
     expect(second![1]).toBe('second round')
   })
 
+  it('steers a second request into the running conversation and settles the interrupted one as superseded', async ({
+    onTestFinished
+  }) => {
+    const f = fixture()
+    const api = f.make(scratchLedger())
+    onTestFinished(api.close)
+    const firstId = await acceptedId(api, { ...body, clientRequestId: 'steer-1' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+    const sessionId = f.start.mock.calls[0]![0].sessionId
+    // The first turn is still running: the newer request is admitted now, not answered busy.
+    const secondId = await acceptedId(api, {
+      ...body,
+      clientRequestId: 'steer-2',
+      text: 'reply 456 now'
+    })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
+    expect(f.start.mock.calls[1]![0].sessionId).toBe(sessionId)
+    expect(f.start.mock.calls[1]![1]).toBe('reply 456 now')
+    // The first turn was cut only to take the newer request: its terminal is never the newer reply.
+    f.result.mockResolvedValue({ status: 'superseded' })
+    expect(await api.result(authorization, firstId)).toMatchObject({ status: 'superseded' })
+    f.result.mockResolvedValue({ status: 'done', text: '456' })
+    expect(await api.result(authorization, secondId)).toMatchObject({ status: 'done', text: '456' })
+  })
+
+  it('keeps answering busy for a second request when the listener turned steering off', async ({
+    onTestFinished
+  }) => {
+    const f = fixture()
+    const api = serviceBotRequests(
+      scratchLedger(),
+      () => grant,
+      f.backend,
+      f.now,
+      undefined,
+      false
+    )
+    onTestFinished(api.close)
+    await acceptedId(api, { ...body, clientRequestId: 'steer-off-1' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+    expect(
+      await api.submit(authorization, { ...body, clientRequestId: 'steer-off-2' })
+    ).toMatchObject({ status: 'busy' })
+    expect(f.start).toHaveBeenCalledTimes(1)
+  })
+
   it('carries bounded image bytes into the native start and rejects non-images', async ({
     onTestFinished
   }) => {
@@ -260,6 +306,7 @@ describe('service bot gateway', () => {
       expectedSessionId: 'session-lost',
       candidateSessionId: 'session-lost',
       timestamp: now,
+      steer: true,
       inputs: [
         'lost',
         'lost-client',
@@ -285,7 +332,7 @@ describe('service bot gateway', () => {
     await acceptedId(api)
   })
 
-  it('rotates the conversation when the old request expires between resolve and claim', async ({
+  it('rotates the conversation when the running request has already expired', async ({
     onTestFinished
   }) => {
     const f = fixture()
@@ -294,17 +341,9 @@ describe('service bot gateway', () => {
     const firstId = await acceptedId(api, { ...body, clientRequestId: 'race-1' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
     const firstSession = f.start.mock.calls[0]![0].sessionId
-    f.advance(100_000)
-    // B resolves the still-live conversation, then its fingerprint work moves the clock past A's
-    // finishBy, so B's claim lapses A and must retry in a new conversation instead of A's.
-    let once = true
-    f.fingerprint.mockImplementation((sessionId) => {
-      if (once) {
-        once = false
-        f.advance(21_000)
-      }
-      return `fingerprint-${sessionId}`
-    })
+    f.advance(120_001)
+    // An expired execution has no trustworthy native end: the newer request opens a new
+    // conversation instead of steering into the one it may still own.
     await acceptedId(api, { ...body, clientRequestId: 'race-2', text: 'after expiry' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
     expect(f.start.mock.calls[1]![0].sessionId).not.toBe(firstSession)
@@ -312,22 +351,20 @@ describe('service bot gateway', () => {
     expect(await api.result(authorization, firstId)).toMatchObject({ status: 'timed_out' })
   })
 
-  it('re-resolves after reconcile retires the conversation it was blocked on', async ({
+  it('re-resolves after a reconcile read settles the expired turn instead of steering into it', async ({
     onTestFinished
   }) => {
     const f = fixture()
     const api = f.make(scratchLedger())
     onTestFinished(api.close)
-    await acceptedId(api, { ...body, clientRequestId: 'reconcile-1' })
+    const firstId = await acceptedId(api, { ...body, clientRequestId: 'reconcile-1' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
     const firstSession = f.start.mock.calls[0]![0].sessionId
-    f.advance(100_000)
-    // Still locked at resolve time; the reconcile read moves the clock past finishBy, settles it
-    // timed out and retires its conversation before the retry.
-    f.result.mockImplementation(async () => {
-      f.advance(21_000)
-      return { status: 'pending' }
-    })
+    f.advance(120_001)
+    // A pending reconcile read settles the expired execution timed out and retires its
+    // conversation, so the next request cannot steer into a turn that may still run.
+    f.result.mockResolvedValue({ status: 'pending' })
+    expect(await api.result(authorization, firstId)).toMatchObject({ status: 'timed_out' })
     await acceptedId(api, { ...body, clientRequestId: 'reconcile-2', text: 'after reconcile' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
     expect(f.start.mock.calls[1]![0].sessionId).not.toBe(firstSession)
@@ -403,10 +440,12 @@ describe('service bot gateway', () => {
     // The slot converges after 120s; the old unknown execution itself is never retried.
     expect(await api.submit(authorization, competing)).toMatchObject({ status: 'accepted' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
-    // New work still cannot open a second slot while that execution is in flight.
+    // A newer request steers into that conversation instead of opening a second slot.
     expect(
       await api.submit(authorization, { ...body, clientRequestId: 'tg-event-3' })
-    ).toMatchObject({ status: 'busy' })
+    ).toMatchObject({ status: 'accepted' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(3))
+    expect(f.start.mock.calls[2]![0].sessionId).toBe(f.start.mock.calls[1]![0].sessionId)
     // A late result of the abandoned execution cannot be relayed.
     f.result.mockResolvedValue({ status: 'done', text: 'late text must not be relayed' })
     expect(await api.result(authorization, requestId)).toMatchObject({ status: 'timed_out' })
@@ -543,6 +582,7 @@ describe('service bot gateway', () => {
       expectedSessionId: 'stale-session',
       candidateSessionId: 'stale-session',
       timestamp: stale - 31_000,
+      steer: true,
       inputs: [
         'stale-request',
         'stale-locked',
@@ -584,12 +624,13 @@ describe('service bot gateway', () => {
     await acceptedId(api, { ...body, clientRequestId: 'owned-1' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
     f.acceptsTurn(false)
-    // B resolves A's mapping while A is still locked; the probe must not run and retire it.
+    // B steers into A's live conversation while A is still locked; the probe must not run or retire it.
     expect(await api.submit(authorization, { ...body, clientRequestId: 'owned-2' })).toMatchObject({
-      status: 'busy'
+      status: 'accepted'
     })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
+    expect(f.start.mock.calls[1]![0].sessionId).toBe(f.start.mock.calls[0]![0].sessionId)
     expect(f.sessionAcceptsTurn).not.toHaveBeenCalled()
-    expect(f.start).toHaveBeenCalledTimes(1)
     releaseStart()
   })
 
@@ -606,6 +647,7 @@ describe('service bot gateway', () => {
       expectedSessionId: 'ready-session',
       candidateSessionId: 'ready-session',
       timestamp: stale - 31_000,
+      steer: true,
       inputs: [
         'ready-request',
         'ready-stale',
@@ -665,6 +707,7 @@ describe('service bot gateway', () => {
       expectedSessionId: 'kept-session',
       candidateSessionId: 'kept-session',
       timestamp: stale - 200_000,
+      steer: true,
       inputs: [
         requestId,
         'kept-ready-client',
@@ -710,6 +753,7 @@ describe('service bot gateway', () => {
       expectedSessionId: 'unknown-kept-session',
       candidateSessionId: 'unknown-kept-session',
       timestamp: stale - 200_000,
+      steer: true,
       inputs: [
         requestId,
         'unknown-kept-client',
@@ -951,6 +995,29 @@ describe('native turn evidence', () => {
     })
   })
 
+  it('treats a turn cut short to take a newer request as superseded, never as a reply', async () => {
+    const cancelled = journal()
+    const cancelledTurn = cancelled.items[1]!.body
+    if (cancelledTurn.kind === 'turn') {
+      cancelledTurn.state = 'interrupted'
+      cancelledTurn.outcome = 'cancellation'
+      cancelledTurn.steered = true
+    }
+    expect(await readServiceBotResult(execution, cancelled, async () => null)).toEqual({
+      status: 'superseded'
+    })
+    // A plain Stop or failure is not a supersede.
+    const stopped = journal()
+    const stoppedTurn = stopped.items[1]!.body
+    if (stoppedTurn.kind === 'turn') {
+      stoppedTurn.state = 'interrupted'
+      stoppedTurn.outcome = 'cancellation'
+    }
+    expect(await readServiceBotResult(execution, stopped, async () => null)).toEqual({
+      status: 'failed'
+    })
+  })
+
   it('distinguishes a waiting queue card from an absent send and reads a legacy end from its turn', async () => {
     const unsent = { ...journal(), submissions: [] }
     expect(await readServiceBotResult(execution, unsent, async () => null, true)).toEqual({
@@ -1034,8 +1101,25 @@ it('opens one visible external conversation per scoped chat and keeps later turn
     grant.botId,
     execution.sessionId,
     'second',
-    expect.objectContaining({ externalService: true, messageId: 'second-send' })
+    expect.objectContaining({ externalService: true, messageId: 'second-send', steer: true })
   )
+  // A listener that turned steering off keeps the queue-only delivery, images included.
+  const queueOnly = nativeServiceBotBackend(
+    runtime,
+    () => ({ botId: grant.botId, folderWorkspaceId }),
+    async () => {},
+    join(mkdtempSync(join(tmpdir(), 'orca-bot-media-')), 'media'),
+    'WeChat',
+    false
+  )
+  await queueOnly.start({ ...execution, clientMessageId: 'third-send' }, 'third', [png], () => permitted)
+  const third = sendToSession.mock.calls.at(-1)
+  expect(third?.[3]).toMatchObject({
+    externalService: true,
+    messageId: 'third-send',
+    steer: false
+  })
+  expect(third?.[3]?.images?.[0]?.path).toMatch(/\.png$/)
   permitted = false
   expect(call?.[3]?.beforeDelivery?.()).toBe(false)
 })

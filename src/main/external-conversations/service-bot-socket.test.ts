@@ -202,8 +202,10 @@ describe.skipIf(process.platform !== 'linux')('private service bot socket', () =
         name,
         principal: `closecat-${name}`,
         channel: name,
-        // The explicit opt-in is part of the strict config schema; alpha exercises it.
-        ...(name === 'alpha' ? { allowFullAccess: true } : {})
+        // The explicit opt-ins are part of the strict config schema; alpha and beta exercise them.
+        ...(name === 'alpha' ? { allowFullAccess: true } : {}),
+        // Steering defaults on; beta stores the documented opt-out and must still load.
+        ...(name === 'beta' ? { steer: false } : {})
       }
       writeFileSync(join(configDirectory, `${name}.json`), JSON.stringify(config), {
         mode: 0o600
