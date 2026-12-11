@@ -27,6 +27,7 @@ export type WorkerThreadRole =
   | 'orca-profile-state-writer'
   | 'orca-row-cache-checkpoint'
   | 'orca-session-search'
+  | 'orca-service-bot-ledger'
   | 'orca-usage-scan'
   | 'orca-warp-theme-parser'
   | 'orca-workspace-space-scan'
