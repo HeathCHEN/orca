@@ -76,6 +76,8 @@ type Operation =
       unlock: boolean
       timestamp: number
       keptSessions?: readonly string[] | null
+      /** Native liveness at settle time: `false` proves the mapped conversation is gone. */
+      live?: boolean
     }
 
 export function serviceBotLedger(path: string) {
