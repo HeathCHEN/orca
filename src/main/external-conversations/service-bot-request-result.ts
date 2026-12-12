@@ -14,31 +14,41 @@ import type { ServiceBotExecution, ServiceBotResult } from './service-bot-reques
 export async function readServiceBotResult(
   execution: ServiceBotExecution,
   journal: AgentJournalSnapshot,
-  asking: (turnItemId: string) => Promise<'permission' | 'question' | null>,
-  waiting = false
+  asking: (turnItemId: string) => Promise<'permission' | 'question' | null>
 ): Promise<ServiceBotResult> {
   if (journal.sessionId !== execution.sessionId) {
     return { status: 'result_unavailable' }
   }
   const placing = structuredAgentSessionSendTurn(journal, execution)
-  if (placing.kind === 'pending' || (placing.kind === 'unsent' && waiting)) {
+  // The submission that carried this send: its own id, or the host's handoff row for its queued
+  // card. A steer hands the request over under a fresh submission id that names the request's id
+  // as `queuedMessageId`, so looking only for the exact id misses the turn that answered it.
+  const submission =
+    journal.submissions.find((entry) => entry.clientMessageId === execution.clientMessageId) ??
+    journal.submissions.findLast((entry) => entry.queuedMessageId === execution.clientMessageId)
+  if (placing.kind === 'pending' || placing.kind === 'unsent') {
+    // A queued card, and a handoff whose row is not visible yet, both leave the send unplaced:
+    // wait rather than settle a request whose own turn may still land.
     return { status: 'pending' }
   }
   if (placing.kind === 'refused') {
     return { status: 'refused' }
   }
-  if (placing.kind === 'shared' && placing.turn) {
-    return placing.turn.turn.state === 'running'
-      ? { status: 'pending' }
-      : { status: 'result_unavailable', settled: true }
-  }
-  if (placing.kind !== 'turn') {
+  if (submission?.payloadFingerprint !== execution.fingerprint) {
     return { status: 'result_unavailable' }
   }
-  const submission = journal.submissions.find(
-    (entry) => entry.clientMessageId === execution.clientMessageId
-  )
-  if (submission?.payloadFingerprint !== execution.fingerprint) {
+  if (placing.kind === 'shared' && placing.turn) {
+    // A turn cut short only to take a newer send answers that newer send: the older request is
+    // superseded however the journal places it, before the shared end below can call it
+    // unavailable.
+    return placing.turn.turn.steered === true &&
+      readAgentJournalTurnOutcome(placing.turn.turn) === 'cancellation'
+      ? { status: 'superseded' }
+      : placing.turn.turn.state === 'running'
+        ? { status: 'pending' }
+        : { status: 'result_unavailable', settled: true }
+  }
+  if (placing.kind !== 'turn') {
     return { status: 'result_unavailable' }
   }
   const outcome = readAgentJournalTurnOutcome(placing.turn)

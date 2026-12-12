@@ -220,12 +220,7 @@ export function nativeServiceBotBackend(
         { withoutToolOutput: true },
         { signal }
       )
-      const result = await readServiceBotResult(
-        execution,
-        observed.journal,
-        observed.asking,
-        observed.card?.state === 'waiting'
-      )
+      const result = await readServiceBotResult(execution, observed.journal, observed.asking)
       return approved(execution.botId) &&
         botOfSession(runtime.bots, execution.sessionId, host)?.id === execution.botId
         ? result
