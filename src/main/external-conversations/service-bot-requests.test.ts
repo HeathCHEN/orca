@@ -884,6 +884,130 @@ const execution: ServiceBotExecution = {
   fingerprint: 'fp'
 }
 const turnItemId = 'sample-turn'
+
+// A production journal slice (2026-12-12 ~12:38 +08:00, session b6e5c949-…): two WeChat requests
+// steered into one running turn. The ids, placements, verdicts and reply are copied from the host
+// journal (the reasoning row's wording is shortened); no bot or WeChat identity is included.
+// Requests: 457f6fa1 (clientRequestId 0ade74d5-…) first, 2be366ca (clientRequestId 6feced01-…)
+// second.
+const incidentSession = 'b6e5c949-d6b2-4d2d-a4b6-b4b91e2f454d'
+// The first request's body opens its own turn. The steer's handoff submission has a host-minted id
+// and carries the second request's id as its `queuedMessageId`; its item is placed in the first
+// turn, while the turn that answered it is named by the handoff's own id.
+const incidentFirstSend = '1797050284518-1228e961553344e6ba5e7aa4820ce2b1'
+const incidentSecondSend = '1797050289463-1afa7aff97de453daca4530cd9988086'
+const incidentSteerSend = '1797050324499-25993ec385c84310bcce7944a81aa686'
+const incidentProviderTurn = (send: string) =>
+  `p:208c5734-4ad5-4cf8-8147-dcd3c4dad010:prompt%3A${send}`
+const incidentTurnItem = (send: string) =>
+  `legacy:dsh:${incidentSession}:turn-lifecycle%3Ap%3A208c5734-4ad5-4cf8-8147-dcd3c4dad010%3Aprompt%253A${send}`
+const incidentProviderMessage = (role: 'reasoning' | 'assistant') =>
+  `legacy:dsh:${incidentSession}:item%3Ap%3A208c5734-4ad5-4cf8-8147-dcd3c4dad010%3A208c5734-4ad5-4cf8-8147-dcd3c4dad010%2Fmessage%253A%255B%2522366d95ed-5f5a-464e-8c76-165de35e6773%2522%252C%2522${role}%2522%255D`
+const incidentReply = '456\n\n老板，收到啦，数字已准确报给你。喵~'
+const incidentFirst: ServiceBotExecution = {
+  botId: grant.botId,
+  sessionId: incidentSession,
+  clientMessageId: incidentFirstSend,
+  fingerprint: 'f045d8f19b077bd5139554062b54fbbb2879868c639f230f367c04b36469afdd'
+}
+const incidentSecond: ServiceBotExecution = {
+  botId: grant.botId,
+  sessionId: incidentSession,
+  clientMessageId: incidentSecondSend,
+  fingerprint: '372db6611c05a8cf99001cc492523c3ac71aaf2184a31a9c782288f0f71d7c86'
+}
+
+function incidentJournal(): AgentJournalSnapshot {
+  return {
+    sessionId: incidentSession,
+    cursor: { epoch: 'incident-epoch', sequence: 14 },
+    submissions: [
+      {
+        clientMessageId: incidentFirstSend,
+        fence: 2,
+        payloadFingerprint: incidentFirst.fingerprint,
+        dispatchState: 'accepted',
+        providerItemId: agentJournalSubmissionKey(incidentFirstSend),
+        reason: null,
+        submittedAt: 1797050285917,
+        resolvedAt: 1797050324539
+      },
+      {
+        clientMessageId: incidentSteerSend,
+        fence: 2,
+        payloadFingerprint: incidentSecond.fingerprint,
+        dispatchState: 'accepted',
+        providerItemId: agentJournalSubmissionKey(incidentSteerSend),
+        reason: null,
+        submittedAt: 1797050324807,
+        resolvedAt: 1797050328067,
+        queuedMessageId: incidentSecondSend
+      }
+    ],
+    items: [
+      item(
+        agentJournalSubmissionKey(incidentFirstSend),
+        3,
+        { kind: 'message', role: 'user', blocks: [{ type: 'text', text: '20秒后回复123' }] },
+        { kind: 'thread' }
+      ),
+      item(
+        incidentTurnItem(incidentFirstSend),
+        4,
+        {
+          kind: 'turn',
+          turnId: incidentProviderTurn(incidentFirstSend),
+          state: 'interrupted',
+          outcome: 'cancellation',
+          steered: true,
+          userItemId: agentJournalSubmissionKey(incidentFirstSend),
+          startedAt: 1797050322665,
+          requestedAt: 1797050322665,
+          completedAt: 1797050326890
+        },
+        { kind: 'thread' }
+      ),
+      item(
+        agentJournalSubmissionKey(incidentSteerSend),
+        8,
+        { kind: 'message', role: 'user', blocks: [{ type: 'text', text: '马上回复456' }] },
+        { kind: 'turn', turnItemId: incidentTurnItem(incidentFirstSend) }
+      ),
+      item(
+        incidentTurnItem(incidentSteerSend),
+        10,
+        {
+          kind: 'turn',
+          turnId: incidentProviderTurn(incidentSteerSend),
+          state: 'completed',
+          outcome: 'success',
+          userItemId: agentJournalSubmissionKey(incidentSteerSend),
+          startedAt: 1797050326121,
+          requestedAt: 1797050326121,
+          completedAt: 1797050329827
+        },
+        { kind: 'thread' }
+      ),
+      item(
+        incidentProviderMessage('reasoning'),
+        13,
+        {
+          kind: 'message',
+          role: 'reasoning',
+          blocks: [{ type: 'text', text: 'The latest message is "马上回复456". Reply "456".' }]
+        },
+        { kind: 'turn', turnItemId: incidentTurnItem(incidentSteerSend) }
+      ),
+      item(
+        incidentProviderMessage('assistant'),
+        14,
+        { kind: 'message', role: 'assistant', blocks: [{ type: 'text', text: incidentReply }] },
+        { kind: 'turn', turnItemId: incidentTurnItem(incidentSteerSend) }
+      )
+    ]
+  }
+}
+
 function item(
   itemId: string,
   sequence: number,
@@ -1106,13 +1230,12 @@ describe('native turn evidence', () => {
     })
   })
 
-  it('distinguishes a waiting queue card from an absent send and reads a legacy end from its turn', async () => {
+  it('keeps an unplaced send pending and reads a legacy end from its turn', async () => {
+    // Neither a queued card nor a handoff row is visible yet: the send may still land, so it must
+    // never settle as unavailable.
     const unsent = { ...journal(), submissions: [] }
-    expect(await readServiceBotResult(execution, unsent, async () => null, true)).toEqual({
-      status: 'pending'
-    })
     expect(await readServiceBotResult(execution, unsent, async () => null)).toEqual({
-      status: 'result_unavailable'
+      status: 'pending'
     })
     // A provider may leave the message's own end out; the completed turn is still the proof.
     const legacyEnd = journal()
@@ -1128,6 +1251,37 @@ describe('native turn evidence', () => {
     if (turn.kind === 'turn') turn.state = 'running'
     expect(await readServiceBotResult(execution, running, async () => null)).toEqual({
       status: 'pending'
+    })
+  })
+})
+
+describe('service bot steer result attribution (production journal slice)', () => {
+  it('reads the older request as superseded and the steered request as its own 456 reply', async () => {
+    const slice = incidentJournal()
+    const first = await readServiceBotResult(incidentFirst, slice, async () => null)
+    const second = await readServiceBotResult(incidentSecond, slice, async () => null)
+    // The older turn was cut only to take the newer request: its terminal is never the 456 reply.
+    expect(first).toEqual({ status: 'superseded' })
+    // The steer's handoff submission has the host's id; the turn it opened is named by that id,
+    // so the second request must claim it and return its own final prose, not time out.
+    expect(second).toEqual({ status: 'done', text: incidentReply })
+    expect([first.status, second.status]).not.toContain('result_unavailable')
+  })
+
+  it('settles an older send as superseded when its cancelled turn is only shared, never unavailable', async () => {
+    const slice = incidentJournal()
+    // Without the steer's own turn there is nothing to hand the newer send to: the older send can
+    // only be placed in the shared turn, whose steered cancellation still settles as superseded.
+    slice.items = slice.items.filter(
+      (entry) =>
+        entry.itemId !== incidentTurnItem(incidentSteerSend) &&
+        !(
+          entry.turnScope?.kind === 'turn' &&
+          entry.turnScope.turnItemId === incidentTurnItem(incidentSteerSend)
+        )
+    )
+    expect(await readServiceBotResult(incidentFirst, slice, async () => null)).toEqual({
+      status: 'superseded'
     })
   })
 })
