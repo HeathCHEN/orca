@@ -8,6 +8,7 @@ import { runtimeBotChats } from '../bots/bot-chat-session'
 import { botMessageBody, type BotRunFields } from '../bots/bot-run-message-body'
 import { botOfSession } from '../bots/bot-session-tabs'
 import { requireStructuredHostUnlessShuttingDown } from '../bots/bot-structured-host'
+import { deleteOrcaChat } from '../native-chat/chat-deletion/orca-chat-delete'
 import { observeStructuredSend } from '../native-chat/agent-session-wire/delivery/structured-agent-session-send-observation'
 import type { OrcaRuntimeService } from '../runtime/orca-runtime'
 import { readServiceBotResult } from './service-bot-request-result'
@@ -104,8 +105,13 @@ export function nativeServiceBotBackend(
         return null
       }
     },
-    sessionAcceptsTurn: async (sessionId) => {
-      let host: Awaited<ReturnType<typeof requireStructuredHostUnlessShuttingDown>>
+    deleteSession: async (sessionId) => {
+      const result = await deleteOrcaChat(runtime, sessionId)
+      if (result.outcome === 'deleted') return 'deleted'
+      if (result.outcome === 'refused' && result.reason === 'not-found') return 'not-found'
+      return 'refused'
+    },
+    sessionAcceptsTurn: async (sessionId) => {      let host: Awaited<ReturnType<typeof requireStructuredHostUnlessShuttingDown>>
       try {
         host = await requireStructuredHostUnlessShuttingDown(runtime)
       } catch {
