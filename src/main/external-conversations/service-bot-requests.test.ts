@@ -79,12 +79,16 @@ function fixture() {
     .mockImplementation(async () => accepts)
   let kept: string[] = []
   const keptSessions = vi.fn(async () => kept)
+  const deleteSession = vi
+    .fn<NonNullable<ServiceBotBackend['deleteSession']>>()
+    .mockResolvedValue('deleted')
   const backend: ServiceBotBackend = {
     start,
     result,
     fingerprint,
     sessionAcceptsTurn,
-    keptSessions
+    keptSessions,
+    deleteSession
   }
   return {
     make: (path: string) =>
@@ -111,7 +115,8 @@ function fixture() {
     start,
     result,
     fingerprint,
-    sessionAcceptsTurn
+    sessionAcceptsTurn,
+    deleteSession
   }
 }
 const scratchLedger = () => join(mkdtempSync(join(tmpdir(), 'orca-bot-tests-')), 'requests.sqlite')
@@ -1486,4 +1491,80 @@ it('marks the first message as external and denies owner-only authority without 
   })
   expect(actors).toEqual([{ kind: 'unknown' }])
   expect(actsForOwner(actors ?? [])).toBe(false)
+})
+
+
+describe('session reset', () => {
+  const resetBody = { version: 1 as const, botId: grant.botId }
+
+  it('rotates the mapping, keeps the old native session, and resets idempotently', async ({ onTestFinished }) => {
+    const path = scratchLedger()
+    const f = fixture()
+    const api = f.make(path)
+    onTestFinished(api.close)
+    expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'reset', pruned: 0 })
+    expect(await api.submit(authorization, body)).toMatchObject({ status: 'accepted' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
+    const firstSession = f.start.mock.calls[0]![0].sessionId
+    expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'reset' })
+    expect(await api.submit(authorization, { ...body, clientRequestId: 'tg-event-2' })).toMatchObject({ status: 'accepted' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
+    expect(f.start.mock.calls[1]![0].sessionId).not.toBe(firstSession)
+    expect(await api.reset(undefined, resetBody)).toMatchObject({ status: 'forbidden' })
+    expect(await api.reset(authorization, { ...resetBody, botId: 'other' })).toMatchObject({ status: 'forbidden' })
+    expect(await api.reset(authorization, { version: 1 })).toMatchObject({ status: 'invalid' })
+  })
+
+  it('prunes the oldest session before a sixth one can be opened', async ({ onTestFinished }) => {
+    const path = scratchLedger()
+    const f = fixture()
+    const api = f.make(path)
+    onTestFinished(api.close)
+    const ledger = serviceBotLedger(path)
+    onTestFinished(ledger.close)
+    for (let index = 0; index < 5; index += 1) {
+      if (index > 0) expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'reset' })
+      expect(await api.submit(authorization, { ...body, clientRequestId: `tg-event-${index}` })).toMatchObject({ status: 'accepted' })
+      await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(index + 1))
+    }
+    const before = await ledger.execute<{ sessionId: string }[]>({ kind: 'sessions', principal: grant.principal, botId: grant.botId })
+    expect(before).toHaveLength(5)
+    expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'reset', pruned: 1 })
+    expect(f.deleteSession).toHaveBeenCalledTimes(1)
+    expect(f.deleteSession.mock.calls[0]![0]).toBe(before[0]!.sessionId)
+    const after = await ledger.execute<{ sessionId: string }[]>({ kind: 'sessions', principal: grant.principal, botId: grant.botId })
+    expect(after).toHaveLength(4)
+    expect(await api.submit(authorization, { ...body, clientRequestId: 'tg-event-6' })).toMatchObject({ status: 'accepted' })
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(6))
+    const final = await ledger.execute<{ sessionId: string }[]>({ kind: 'sessions', principal: grant.principal, botId: grant.botId })
+    expect(final).toHaveLength(5)
+  })
+
+  it('aborts the reset when deleting the oldest native session is refused', async ({ onTestFinished }) => {
+    const path = scratchLedger()
+    const f = fixture()
+    const api = f.make(path)
+    onTestFinished(api.close)
+    const ledger = serviceBotLedger(path)
+    onTestFinished(ledger.close)
+    for (let index = 0; index < 5; index += 1) {
+      if (index > 0) await api.reset(authorization, resetBody)
+      expect(await api.submit(authorization, { ...body, clientRequestId: `tg-refused-${index}` })).toMatchObject({ status: 'accepted' })
+      await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(index + 1))
+    }
+    f.deleteSession.mockResolvedValue('refused')
+    expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'conflict' })
+    const sessions = await ledger.execute<{ sessionId: string }[]>({ kind: 'sessions', principal: grant.principal, botId: grant.botId })
+    expect(sessions).toHaveLength(5)
+  })
+
+  it('returns conflict while the current conversation still owns a turn', async ({ onTestFinished }) => {
+    const path = scratchLedger()
+    const f = fixture()
+    const api = f.make(path)
+    onTestFinished(api.close)
+    expect(await api.submit(authorization, body)).toMatchObject({ status: 'accepted' })
+    expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'conflict' })
+    expect(f.deleteSession).not.toHaveBeenCalled()
+  })
 })
