@@ -1497,17 +1497,30 @@ it('marks the first message as external and denies owner-only authority without 
 describe('session reset', () => {
   const resetBody = { version: 1 as const, botId: grant.botId }
 
+  async function submitAndSettle(
+    api: ReturnType<typeof serviceBotRequests>,
+    f: ReturnType<typeof fixture>,
+    input: Record<string, unknown>
+  ): Promise<string> {
+    const accepted = await api.submit(authorization, input)
+    expect(accepted).toMatchObject({ status: 'accepted' })
+    if (!('requestId' in accepted)) throw new Error('expected accepted request')
+    f.result.mockResolvedValue({ status: 'done', text: 'ok' })
+    expect(await api.result(authorization, accepted.requestId)).toMatchObject({ status: 'done' })
+    return accepted.requestId
+  }
+
   it('rotates the mapping, keeps the old native session, and resets idempotently', async ({ onTestFinished }) => {
     const path = scratchLedger()
     const f = fixture()
     const api = f.make(path)
     onTestFinished(api.close)
     expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'reset', pruned: 0 })
-    expect(await api.submit(authorization, body)).toMatchObject({ status: 'accepted' })
+    await submitAndSettle(api, f, body)
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
     const firstSession = f.start.mock.calls[0]![0].sessionId
     expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'reset' })
-    expect(await api.submit(authorization, { ...body, clientRequestId: 'tg-event-2' })).toMatchObject({ status: 'accepted' })
+    await submitAndSettle(api, f, { ...body, clientRequestId: 'tg-event-2' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
     expect(f.start.mock.calls[1]![0].sessionId).not.toBe(firstSession)
     expect(await api.reset(undefined, resetBody)).toMatchObject({ status: 'forbidden' })
@@ -1524,7 +1537,7 @@ describe('session reset', () => {
     onTestFinished(ledger.close)
     for (let index = 0; index < 5; index += 1) {
       if (index > 0) expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'reset' })
-      expect(await api.submit(authorization, { ...body, clientRequestId: `tg-event-${index}` })).toMatchObject({ status: 'accepted' })
+      await submitAndSettle(api, f, { ...body, clientRequestId: `tg-event-${index}` })
       await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(index + 1))
     }
     const before = await ledger.execute<{ sessionId: string }[]>({ kind: 'sessions', principal: grant.principal, botId: grant.botId })
@@ -1534,7 +1547,7 @@ describe('session reset', () => {
     expect(f.deleteSession.mock.calls[0]![0]).toBe(before[0]!.sessionId)
     const after = await ledger.execute<{ sessionId: string }[]>({ kind: 'sessions', principal: grant.principal, botId: grant.botId })
     expect(after).toHaveLength(4)
-    expect(await api.submit(authorization, { ...body, clientRequestId: 'tg-event-6' })).toMatchObject({ status: 'accepted' })
+    await submitAndSettle(api, f, { ...body, clientRequestId: 'tg-event-6' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(6))
     const final = await ledger.execute<{ sessionId: string }[]>({ kind: 'sessions', principal: grant.principal, botId: grant.botId })
     expect(final).toHaveLength(5)
@@ -1549,7 +1562,7 @@ describe('session reset', () => {
     onTestFinished(ledger.close)
     for (let index = 0; index < 5; index += 1) {
       if (index > 0) await api.reset(authorization, resetBody)
-      expect(await api.submit(authorization, { ...body, clientRequestId: `tg-refused-${index}` })).toMatchObject({ status: 'accepted' })
+      await submitAndSettle(api, f, { ...body, clientRequestId: `tg-refused-${index}` })
       await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(index + 1))
     }
     f.deleteSession.mockResolvedValue('refused')
