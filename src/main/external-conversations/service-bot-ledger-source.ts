@@ -52,6 +52,9 @@ const claimConversation = db.prepare(
 const sessionRows = db.prepare(
   'SELECT sessionId, createdAt FROM service_bot_sessions WHERE principal = ? AND botId = ? ORDER BY createdAt ASC, sessionId ASC'
 )
+const conversationsForBot = db.prepare(
+  'SELECT sessionId, createdAt FROM service_bot_conversations WHERE principal = ? AND botId = ?'
+)
 const addSession = db.prepare(
   'INSERT INTO service_bot_sessions (principal, botId, sessionId, createdAt) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'
 )
@@ -121,7 +124,7 @@ const operations = {
     lapse(timestamp)
     const conversationInserted = claimConversation.run(principal, botId, sessionKey, candidateSessionId, timestamp).changes === 1
     const finalSessionId = conversationByKey.get(principal, botId, sessionKey).sessionId
-    if (conversationInserted) addSession.run(principal, botId, finalSessionId, timestamp)
+    if (conversationInserted || finalSessionId) addSession.run(principal, botId, finalSessionId, timestamp)
     if (finalSessionId !== expectedSessionId) {
       // Never insert a row that would run in a session the caller did not resolve.
       return { inserted: false, sessionId: finalSessionId, retry: true }
@@ -164,7 +167,14 @@ const operations = {
     lapse(timestamp)
     return true
   },
-  sessions: ({ principal, botId }) => sessionRows.all(principal, botId),
+  sessions: ({ principal, botId }) => {
+    // Mappings created before service_bot_sessions existed are still live native sessions;
+    // record them before counting so the cap sees the whole set.
+    for (const row of conversationsForBot.all(principal, botId)) {
+      addSession.run(principal, botId, row.sessionId, row.createdAt)
+    }
+    return sessionRows.all(principal, botId)
+  },
   forgetSession: ({ principal, botId, sessionId }) => {
     forgetSessionRow.run(principal, botId, sessionId)
     forgetSessionConversations.run(principal, botId, sessionId)
@@ -185,7 +195,9 @@ const operations = {
     const existed = conversationByKey.get(principal, botId, sessionKey) !== undefined
     const inserted = claimConversation.run(principal, botId, sessionKey, sessionId, timestamp).changes === 1
     const finalSessionId = conversationByKey.get(principal, botId, sessionKey).sessionId
-    if (inserted) addSession.run(principal, botId, finalSessionId, timestamp)
+    // Backfill the history for mappings written before this table existed, so the five-session
+    // cap counts every native conversation this listener still owns.
+    addSession.run(principal, botId, finalSessionId, timestamp)
     return {
       sessionId: finalSessionId,
       existed,
