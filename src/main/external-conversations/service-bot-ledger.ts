@@ -29,10 +29,14 @@ export type ServiceBotRow = {
   text: string | null
 }
 
+export type ServiceBotSession = { sessionId: string; createdAt: number }
+
 type Lookup = { key: string; timestamp: number }
 type Operation =
   | { kind: 'ready'; timestamp: number; keptSessions?: readonly string[] | null }
   | { kind: 'locked'; timestamp: number; keptSessions?: readonly string[] | null }
+  | { kind: 'sessions'; principal: string; botId: string }
+  | { kind: 'forgetSession'; principal: string; botId: string; sessionId: string }
   | {
       kind: 'claim'
       inputs: (string | number)[]
