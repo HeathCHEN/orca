@@ -26,6 +26,11 @@ db.exec(\`
     sessionId TEXT NOT NULL, createdAt INTEGER NOT NULL,
     PRIMARY KEY (principal, botId, sessionKey)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS service_bot_sessions (
+    principal TEXT NOT NULL, botId TEXT NOT NULL, sessionId TEXT NOT NULL,
+    createdAt INTEGER NOT NULL,
+    PRIMARY KEY (principal, botId, sessionId)
+  ) STRICT;
 \`)
 const claim = db.prepare(\`
   INSERT INTO service_bot_requests
@@ -41,6 +46,20 @@ const conversationByKey = db.prepare(
 )
 const claimConversation = db.prepare(
   'INSERT INTO service_bot_conversations (principal, botId, sessionKey, sessionId, createdAt) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING'
+)
+// Every session this listener ever opened stays here until the 5-session cap or an explicit
+// delete removes it. The active conversation mapping above is only the current one.
+const sessionRows = db.prepare(
+  'SELECT sessionId, createdAt FROM service_bot_sessions WHERE principal = ? AND botId = ? ORDER BY createdAt ASC, sessionId ASC'
+)
+const addSession = db.prepare(
+  'INSERT INTO service_bot_sessions (principal, botId, sessionId, createdAt) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'
+)
+const forgetSessionRow = db.prepare(
+  'DELETE FROM service_bot_sessions WHERE principal = ? AND botId = ? AND sessionId = ?'
+)
+const forgetSessionConversations = db.prepare(
+  'DELETE FROM service_bot_conversations WHERE principal = ? AND botId = ? AND sessionId = ?'
 )
 // Admission counts conversations, not requests: a steer joins one conversation's turn instead
 // of starting another agent, so two requests in that conversation are still one running turn.
@@ -100,8 +119,9 @@ const operations = {
     // A lapse in this same serialized operation may release an expired request in this
     // conversation; the mapping itself stays unless the liveness probe proves it is gone.
     lapse(timestamp)
-    claimConversation.run(principal, botId, sessionKey, candidateSessionId, timestamp)
+    const conversationInserted = claimConversation.run(principal, botId, sessionKey, candidateSessionId, timestamp).changes === 1
     const finalSessionId = conversationByKey.get(principal, botId, sessionKey).sessionId
+    if (conversationInserted) addSession.run(principal, botId, finalSessionId, timestamp)
     if (finalSessionId !== expectedSessionId) {
       // Never insert a row that would run in a session the caller did not resolve.
       return { inserted: false, sessionId: finalSessionId, retry: true }
@@ -144,6 +164,12 @@ const operations = {
     lapse(timestamp)
     return true
   },
+  sessions: ({ principal, botId }) => sessionRows.all(principal, botId),
+  forgetSession: ({ principal, botId, sessionId }) => {
+    forgetSessionRow.run(principal, botId, sessionId)
+    forgetSessionConversations.run(principal, botId, sessionId)
+    return true
+  },
   retire: ({ principal, botId, sessionKey, sessionId, timestamp }) => {
     forget.run(timestamp)
     lapse(timestamp)
@@ -157,8 +183,9 @@ const operations = {
     lapseUnstarted.run(timestamp)
     lapse(timestamp)
     const existed = conversationByKey.get(principal, botId, sessionKey) !== undefined
-    claimConversation.run(principal, botId, sessionKey, sessionId, timestamp)
+    const inserted = claimConversation.run(principal, botId, sessionKey, sessionId, timestamp).changes === 1
     const finalSessionId = conversationByKey.get(principal, botId, sessionKey).sessionId
+    if (inserted) addSession.run(principal, botId, finalSessionId, timestamp)
     return {
       sessionId: finalSessionId,
       existed,

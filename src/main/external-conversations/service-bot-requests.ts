@@ -59,6 +59,8 @@ export type ServiceBotBackend = {
   sessionAcceptsTurn?(sessionId: string): Promise<boolean>
   /** Sessions whose writer the host kept alive; null means the layer cannot tell (unknown). */
   keptSessions?(): Promise<readonly string[] | null>
+  /** Delete the native conversation (not only its mapping); absent means this build cannot. */
+  deleteSession?(sessionId: string): Promise<'deleted' | 'not-found' | 'refused'>
 }
 
 type RequestBody = {
@@ -139,6 +141,21 @@ function isRequestBody(value: unknown): value is RequestBody {
     body.text.trim().length > 0 &&
     Buffer.byteLength(body.text) <= MAX_SERVICE_BOT_TEXT_BYTES &&
     (body.images === undefined || isImages(body.images))
+  )
+}
+
+type ResetBody = { version: 1; botId: string }
+
+function isResetBody(value: unknown): value is ResetBody {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false
+  }
+  const body = value as Partial<ResetBody>
+  return (
+    Object.keys(body).length === 2 &&
+    body.version === SERVICE_BOT_VERSION &&
+    typeof body.botId === 'string' &&
+    ID.test(body.botId)
   )
 }
 
@@ -239,8 +256,60 @@ export function serviceBotRequests(
       return undefined
     }
   }
+  const listSessions = (grant: ServiceBotGrant) =>
+    ledger.execute<{ sessionId: string; createdAt: number }[]>({
+      kind: 'sessions',
+      principal: grant.principal,
+      botId: grant.botId
+    })
+  const forgetSession = (grant: ServiceBotGrant, sessionId: string) =>
+    ledger.execute<boolean>({
+      kind: 'forgetSession',
+      principal: grant.principal,
+      botId: grant.botId,
+      sessionId
+    })
+  const deleteNative = async (sessionId: string): Promise<'deleted' | 'not-found' | 'refused'> => {
+    if (!backend.deleteSession) return 'refused'
+    try {
+      return await backend.deleteSession(sessionId)
+    } catch {
+      return 'refused'
+    }
+  }
+  /** A newly mapped session must not push this bot past its five kept sessions. */
+  const ensureCapacityAfterCreate = async (
+    grant: ServiceBotGrant,
+    newSessionId: string
+  ): Promise<boolean> => {
+    const sessions = await listSessions(grant)
+    let remaining = Math.max(0, sessions.length - 5)
+    if (remaining === 0) return true
+    const ordered = [
+      ...sessions.filter((session) => session.sessionId !== newSessionId),
+      ...sessions.filter((session) => session.sessionId === newSessionId)
+    ]
+    for (const session of ordered) {
+      if (remaining === 0) break
+      if (session.sessionId === newSessionId) break
+      const outcome = await deleteNative(session.sessionId)
+      if (outcome !== 'deleted' && outcome !== 'not-found') {
+        // The new mapping was only just created; drop it so no sixth session is kept.
+        await forgetSession(grant, newSessionId)
+        return false
+      }
+      await forgetSession(grant, session.sessionId)
+      remaining -= 1
+    }
+    if (remaining > 0) {
+      await forgetSession(grant, newSessionId)
+      return false
+    }
+    return true
+  }
   let closed = false
   let draining = false
+  let resetting = false
   let pending = 0
   const withSlot = async <T>(work: () => Promise<T>): Promise<T> => {
     pending += 1
@@ -374,6 +443,7 @@ export function serviceBotRequests(
 
   async function submitWork(authorization: string | undefined, body: unknown) {
     if (draining) return error('unavailable')
+    if (resetting) return error('busy')
     const grant = authenticated(authorization)
     if (!grant) return error('forbidden')
     if (!isRequestBody(body)) return error('invalid')
@@ -412,7 +482,7 @@ export function serviceBotRequests(
     // Lazy fencing: a mapping whose native conversation can no longer accept a turn (for example,
     // one opened by a runtime process this one replaced) is retired before the claim, so the first
     // request after a restart does not wait out the turn budget.
-    const resolveAliveSession = async () => {
+    const resolveAliveSession = async (): Promise<string | null> => {
       let resolved = await resolveSession()
       if (resolved.existed && !resolved.locked && backend.sessionAcceptsTurn) {
         let alive = true
@@ -427,10 +497,17 @@ export function serviceBotRequests(
           resolved = await resolveSession()
         }
       }
+      if (!resolved.existed && !(await ensureCapacityAfterCreate(grant, resolved.sessionId))) {
+        return null
+      }
       return resolved.sessionId
     }
     const claimWork = async () => {
-      let sessionId = await resolveAliveSession()
+      const resolvedSessionId = await resolveAliveSession()
+      if (!resolvedSessionId) {
+        return { claim: undefined, execution: undefined, authorized: () => false }
+      }
+      let sessionId = resolvedSessionId
       let execution: ServiceBotExecution | undefined
       let authorized: () => boolean = () => false
       let claim: ClaimAdmission | undefined
@@ -528,6 +605,64 @@ export function serviceBotRequests(
       : error('forbidden')
   }
 
+  async function resetWork(authorization: string | undefined, body: unknown) {
+    if (draining) return error('unavailable')
+    const grant = authenticated(authorization)
+    if (!grant) return error('forbidden')
+    if (!isResetBody(body)) return error('invalid')
+    if (body.botId !== grant.botId) return error('forbidden')
+    resetting = true
+    try {
+      const resolved = await ledger.execute<{ sessionId: string; existed: boolean; locked: boolean }>({
+        kind: 'resolve',
+        principal: grant.principal,
+        botId: grant.botId,
+        sessionKey: grant.sessionKey,
+        sessionId: randomUUID(),
+        timestamp: now(),
+        keptSessions: await keptSessions()
+      })
+      if (resolved.locked) return error('conflict')
+      // Reset itself does not create the next session; the next message will. Keep at most four
+      // so that creation still lands within the five-session cap.
+      const sessions = await listSessions(grant)
+      let remaining = Math.max(0, sessions.length - 4)
+      let currentDeleted = false
+      const ordered = [
+        ...sessions.filter((session) => session.sessionId !== resolved.sessionId),
+        ...sessions.filter((session) => session.sessionId === resolved.sessionId)
+      ]
+      let pruned = 0
+      for (const session of ordered) {
+        if (remaining === 0) break
+        const outcome = await deleteNative(session.sessionId)
+        if (outcome !== 'deleted' && outcome !== 'not-found') {
+          // Abort without touching the current mapping; only older sessions already deleted
+          // stay deleted (a legacy over-cap case, never the steady one).
+          return error('conflict')
+        }
+        await forgetSession(grant, session.sessionId)
+        if (session.sessionId === resolved.sessionId) currentDeleted = true
+        remaining -= 1
+        pruned += 1
+      }
+      if (resolved.existed && !currentDeleted) {
+        const retired = await ledger.execute<boolean>({
+          kind: 'retire',
+          principal: grant.principal,
+          botId: grant.botId,
+          sessionKey: grant.sessionKey,
+          sessionId: resolved.sessionId,
+          timestamp: now()
+        })
+        if (!retired) return error('conflict')
+      }
+      return { version: SERVICE_BOT_VERSION, status: 'reset' as const, pruned }
+    } finally {
+      resetting = false
+    }
+  }
+
   return {
     ready: async () =>
       ledger.execute<boolean>({
@@ -556,6 +691,8 @@ export function serviceBotRequests(
     },
     submit: (authorization: string | undefined, body: unknown) =>
       withSlot(() => submitWork(authorization, body)),
+    reset: (authorization: string | undefined, body: unknown) =>
+      withSlot(() => resetWork(authorization, body)),
     recover: (authorization: string | undefined, clientRequestId: string) =>
       withSlot(() => recoverWork(authorization, clientRequestId)),
     result: (authorization: string | undefined, requestId: string) =>
