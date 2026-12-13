@@ -35,6 +35,7 @@ async function readBody(request: IncomingMessage): Promise<unknown> {
 
 const httpStatus: Record<string, number> = {
   accepted: 202,
+  reset: 202,
   invalid: 400,
   forbidden: 403,
   unknown: 404,
@@ -64,6 +65,10 @@ export function serviceBotRequestListener(
       const { authorization } = request.headers
       if (request.method === 'POST' && request.url === '/v1/requests') {
         respond(response, await gateway.submit(authorization, await readBody(request)))
+        return
+      }
+      if (request.method === 'POST' && request.url === '/v1/sessions/reset') {
+        respond(response, await gateway.reset(authorization, await readBody(request)))
         return
       }
       const lookup = /^\/v1\/(requests|recovery)\/([A-Za-z0-9_-]{1,128})$/.exec(request.url ?? '')
