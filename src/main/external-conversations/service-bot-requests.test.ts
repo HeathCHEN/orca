@@ -1150,7 +1150,8 @@ describe('native turn evidence', () => {
       text: finalText
     })
     expect(await readServiceBotResult(execution, journal(), async () => 'permission')).toEqual({
-      status: 'approval_pending'
+      status: 'approval_pending',
+      progress: { phase: 'attention', updatedAt: expect.any(Number) }
     })
   })
 
@@ -1168,7 +1169,8 @@ describe('native turn evidence', () => {
       text: '图的答案是 42'
     })
     expect(await readServiceBotResult(execution, toolJournal(), async () => 'permission')).toEqual({
-      status: 'approval_pending'
+      status: 'approval_pending',
+      progress: { phase: 'attention', updatedAt: expect.any(Number) }
     })
     const endsOnTool = toolJournal()
     endsOnTool.items.push(toolItem('late-tool', 6))
@@ -1248,7 +1250,8 @@ describe('native turn evidence', () => {
     // never settle as unavailable.
     const unsent = { ...journal(), submissions: [] }
     expect(await readServiceBotResult(execution, unsent, async () => null)).toEqual({
-      status: 'pending'
+      status: 'pending',
+      progress: { phase: 'queued', updatedAt: expect.any(Number) }
     })
     // A provider may leave the message's own end out; the completed turn is still the proof.
     const legacyEnd = journal()
@@ -1262,8 +1265,9 @@ describe('native turn evidence', () => {
     const running = journal()
     const turn = running.items[1]!.body
     if (turn.kind === 'turn') turn.state = 'running'
-    expect(await readServiceBotResult(execution, running, async () => null)).toEqual({
-      status: 'pending'
+    expect(await readServiceBotResult(execution, running, async () => null)).toMatchObject({
+      status: 'pending',
+      progress: { phase: 'working', preview: 'different turn' }
     })
   })
 })

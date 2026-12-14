@@ -6,9 +6,100 @@ import type {
 import { isRootAgentJournalItem } from '../../shared/agent-session/journal/agent-session-journal-producer'
 import { readAgentJournalTurnOutcome } from '../../shared/agent-session/lifecycle/records/agent-session-turn-record'
 import { assistantProse } from '../../shared/agent-session/requests/structured-agent-session-assistant-prose'
-import { isQuietBotResult } from '../../shared/bot-quiet-result'
+import { latestStructuredAgentSessionRequest } from '../../shared/agent-session/requests/structured-agent-session-latest-request'
+import { projectStructuredAgentSessionStatusSummary } from '../../shared/agent-session/view/structured-agent-session-projection'
+import { isQuietBotResult, stripQuietBotMarker } from '../../shared/bot-quiet-result'
+import { connectorTurnActivityParts } from '../../shared/connectors/connector-turn-activity-line'
+import { sliceAtCodeUnitLimit } from '../../shared/text/surrogate-safe-text-slice'
 import { structuredAgentSessionSendTurn } from '../../shared/structured-agent-session-send-turn'
-import type { ServiceBotExecution, ServiceBotResult } from './service-bot-requests'
+import type {
+  ServiceBotExecution,
+  ServiceBotProgress,
+  ServiceBotResult
+} from './service-bot-requests'
+
+/** A preview is one line, under Telegram's own single-message comfort zone. */
+const PROGRESS_PREVIEW_MAX_CHARS = 200
+
+/** One line, bounded, with the bot's silence marker dropped: it says nothing a person should read. */
+function progressPreview(message: string | undefined): string | undefined {
+  const text = message?.trim()
+  if (!text || isQuietBotResult(text)) {
+    return undefined
+  }
+  const shown = stripQuietBotMarker(text).replace(/\s+/g, ' ').trim()
+  if (!shown) {
+    return undefined
+  }
+  return shown.length <= PROGRESS_PREVIEW_MAX_CHARS
+    ? shown
+    : `${sliceAtCodeUnitLimit(shown, PROGRESS_PREVIEW_MAX_CHARS - 1).trimEnd()}…`
+}
+
+/**
+ * The running turn's progress, read from the same status projection the sidebar publishes: no extra
+ * journal read, no ledger write. Null whenever the send's own turn is not the one proving the
+ * status, so a steer can never hand an older request the newer turn's words.
+ */
+export function readServiceBotProgress(
+  execution: ServiceBotExecution,
+  journal: AgentJournalSnapshot,
+  options?: { now?: () => number }
+): ServiceBotProgress | null {
+  const now = options?.now ?? Date.now
+  const updatedAt = now()
+  const placing = structuredAgentSessionSendTurn(journal, execution)
+  if (placing.kind === 'pending' || placing.kind === 'unsent') {
+    // Accepted but its turn has not opened yet: the wait itself is the progress.
+    const submission =
+      journal.submissions.find((entry) => entry.clientMessageId === execution.clientMessageId) ??
+      journal.submissions.findLast((entry) => entry.queuedMessageId === execution.clientMessageId)
+    return {
+      phase: 'queued',
+      ...(submission ? { startedAt: submission.submittedAt } : {}),
+      updatedAt
+    }
+  }
+  const turn =
+    placing.kind === 'turn'
+      ? placing.turn
+      : placing.kind === 'shared' && placing.turn
+        ? placing.turn.turn
+        : null
+  if (!turn || turn.state !== 'running') {
+    return null
+  }
+  const latest = latestStructuredAgentSessionRequest(journal.items, journal.submissions)
+  if (latest?.id !== turn.turnId) {
+    return null
+  }
+  const summary = projectStructuredAgentSessionStatusSummary(journal.items, journal.submissions)
+  if (summary.status === null || summary.status === 'idle') {
+    return null
+  }
+  const activity = connectorTurnActivityParts(summary.toolName, summary.toolInput)
+  const preview = progressPreview(summary.lastAssistantMessage)
+  return {
+    phase: summary.status === 'attention' ? 'attention' : 'working',
+    ...(activity ? { activity } : {}),
+    ...(preview ? { preview } : {}),
+    ...(summary.statusStartedAt !== undefined ? { startedAt: summary.statusStartedAt } : {}),
+    updatedAt
+  }
+}
+
+function pendingProgress(
+  execution: ServiceBotExecution,
+  journal: AgentJournalSnapshot
+): { progress?: ServiceBotProgress } {
+  try {
+    const progress = readServiceBotProgress(execution, journal)
+    return progress ? { progress } : {}
+  } catch {
+    // Progress is optional evidence: a reader that cannot build it still answers pending.
+    return {}
+  }
+}
 
 /** Uses the native host's operation window, which retains the anchored turn and its competing sends. */
 export async function readServiceBotResult(
@@ -29,7 +120,7 @@ export async function readServiceBotResult(
   if (placing.kind === 'pending' || placing.kind === 'unsent') {
     // A queued card, and a handoff whose row is not visible yet, both leave the send unplaced:
     // wait rather than settle a request whose own turn may still land.
-    return { status: 'pending' }
+    return { status: 'pending', ...pendingProgress(execution, journal) }
   }
   if (placing.kind === 'refused') {
     return { status: 'refused' }
@@ -58,10 +149,17 @@ export async function readServiceBotResult(
       : { status: 'failed' }
   }
   if (await asking(turn.itemId)) {
-    return { status: 'approval_pending' }
+    const progress = pendingProgress(execution, journal).progress
+    // A prompt is proof the turn is stuck on the person, whatever the summary says.
+    return {
+      status: 'approval_pending',
+      progress: progress
+        ? { ...progress, phase: 'attention' }
+        : { phase: 'attention', updatedAt: Date.now() }
+    }
   }
   if (turn.turn.state === 'running') {
-    return { status: 'pending' }
+    return { status: 'pending', ...pendingProgress(execution, journal) }
   }
   if (turn.turn.state !== 'completed' || outcome !== 'success') {
     return placing.kind === 'shared'
