@@ -1,5 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createStructuredAgentSessionOperationId } from '../../shared/agent-session/lifecycle/operations/structured-agent-session-mutation'
+import type { ConnectorActivityKind } from '../../shared/connectors/connector-turn-activity-line'
 import { detectImageFileSignature } from '../../shared/file-content/image-file-signature'
 import { serviceBotLedger, type ServiceBotRow } from './service-bot-ledger'
 
@@ -38,8 +39,31 @@ type ClaimAdmission = {
   retry?: boolean
 }
 
+export type ServiceBotProgressPhase = 'queued' | 'working' | 'attention'
+
+/** What the running turn is doing, in a client's own words: the connector's tool classes. */
+export type ServiceBotProgressActivity = {
+  kind: ConnectorActivityKind
+  detail?: string
+}
+
+/**
+ * Read-only progress for a pending request, made from the status projection the sidebar already
+ * publishes. Never settled into the ledger and absent from every terminal response.
+ */
+export type ServiceBotProgress = {
+  phase: ServiceBotProgressPhase
+  activity?: ServiceBotProgressActivity
+  /** The turn's latest assistant prose, one line. */
+  preview?: string
+  /** When the current phase began; a client without it uses its own claim time. */
+  startedAt?: number
+  /** The server's clock when this projection was built. */
+  updatedAt: number
+}
+
 export type ServiceBotResult =
-  | { status: 'pending' | 'approval_pending' }
+  | { status: 'pending' | 'approval_pending'; progress?: ServiceBotProgress }
   | { status: 'failed' | 'refused' }
   /** Its turn was cut short only to take a newer request: terminal, never a reply and never retried. */
   | { status: 'superseded' }
@@ -203,7 +227,8 @@ const acceptance = ({ requestId, clientRequestId }: ServiceBotRow) => ({
 
 function projection(
   row: ServiceBotRow,
-  status = row.status as ServiceBotRow['status'] | 'approval_pending'
+  status = row.status as ServiceBotRow['status'] | 'approval_pending',
+  progress?: ServiceBotProgress
 ) {
   const identity = {
     version: SERVICE_BOT_VERSION,
@@ -212,16 +237,26 @@ function projection(
     botId: row.botId,
     sessionKey: row.sessionKey
   }
-  return status === 'done' && row.text !== null
-    ? {
-        ...identity,
-        status: 'done',
-        turn: 'own',
-        outcome: 'success',
-        complete: true,
-        text: row.text
-      }
-    : { ...identity, status }
+  if (status === 'done' && row.text !== null) {
+    return {
+      ...identity,
+      status: 'done' as const,
+      turn: 'own' as const,
+      outcome: 'success' as const,
+      complete: true as const,
+      text: row.text
+    }
+  }
+  // Progress only rides a request that is still running: a settled row must never carry a stale one.
+  return {
+    ...identity,
+    status,
+    ...(progress !== undefined &&
+    row.status === 'pending' &&
+    (status === 'pending' || status === 'approval_pending')
+      ? { progress }
+      : {})
+  }
 }
 
 export function serviceBotRequests(
@@ -397,7 +432,11 @@ export function serviceBotRequests(
     })
   }
 
-  async function readResult(authorization: string | undefined, requestId: string, reconcile = false) {
+  async function readResult(
+    authorization: string | undefined,
+    requestId: string,
+    reconcile = false
+  ) {
     const grant = authenticated(authorization)
     if (!grant) return error('forbidden')
     let row = await read(requestId)
@@ -419,7 +458,11 @@ export function serviceBotRequests(
     }
     if (!observed) return projection(row)
     if (observed.status === 'pending' || observed.status === 'approval_pending') {
-      return projection(row, row.status === 'pending' ? observed.status : row.status)
+      return projection(
+        row,
+        row.status === 'pending' ? observed.status : row.status,
+        observed.progress
+      )
     }
     if (observed.status === 'result_unavailable' && !observed.settled) {
       // A pending send with no trustworthy end continues to consume capacity.
@@ -613,7 +656,11 @@ export function serviceBotRequests(
     if (body.botId !== grant.botId) return error('forbidden')
     resetting = true
     try {
-      const resolved = await ledger.execute<{ sessionId: string; existed: boolean; locked: boolean }>({
+      const resolved = await ledger.execute<{
+        sessionId: string
+        existed: boolean
+        locked: boolean
+      }>({
         kind: 'resolve',
         principal: grant.principal,
         botId: grant.botId,
