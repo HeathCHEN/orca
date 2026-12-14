@@ -70,9 +70,7 @@ function fixture() {
   let time = 1_800_000_000_000
   const start = vi.fn<ServiceBotBackend['start']>().mockResolvedValue(undefined)
   const result = vi.fn<ServiceBotBackend['result']>().mockResolvedValue({ status: 'pending' })
-  const fingerprint = vi
-    .fn<ServiceBotBackend['fingerprint']>()
-    .mockReturnValue('body-fingerprint')
+  const fingerprint = vi.fn<ServiceBotBackend['fingerprint']>().mockReturnValue('body-fingerprint')
   let accepts = true
   const sessionAcceptsTurn = vi
     .fn<NonNullable<ServiceBotBackend['sessionAcceptsTurn']>>()
@@ -253,14 +251,7 @@ describe('service bot gateway', () => {
     onTestFinished
   }) => {
     const f = fixture()
-    const api = serviceBotRequests(
-      scratchLedger(),
-      () => grant,
-      f.backend,
-      f.now,
-      undefined,
-      false
-    )
+    const api = serviceBotRequests(scratchLedger(), () => grant, f.backend, f.now, undefined, false)
     onTestFinished(api.close)
     await acceptedId(api, { ...body, clientRequestId: 'steer-off-1' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(1))
@@ -395,9 +386,10 @@ describe('service bot gateway', () => {
     f.advance(DEFAULT_SERVICE_BOT_FINISH_MS + 1)
     expect(await api.result(authorization, firstId)).toMatchObject({ status: 'timed_out' })
     // The native outcome is unknown: the same client request must never launch again.
-    expect(
-      await api.submit(authorization, { ...body, clientRequestId: 'crash-1' })
-    ).toMatchObject({ status: 'accepted', requestId: firstId })
+    expect(await api.submit(authorization, { ...body, clientRequestId: 'crash-1' })).toMatchObject({
+      status: 'accepted',
+      requestId: firstId
+    })
     expect(f.start).toHaveBeenCalledTimes(1)
     // A new request cannot join a conversation a possibly-live turn still owns.
     await acceptedId(api, { ...body, clientRequestId: 'after-crash', text: 'next' })
@@ -698,7 +690,11 @@ describe('service bot gateway', () => {
     f.advance(DEFAULT_SERVICE_BOT_FINISH_MS + 1)
     expect(await api.result(authorization, firstId)).toMatchObject({ status: 'timed_out' })
     // The kept mapping survives the timeout; the next request queues in the same conversation.
-    await acceptedId(api, { ...body, clientRequestId: 'kept-timeout-2', text: 'after kept timeout' })
+    await acceptedId(api, {
+      ...body,
+      clientRequestId: 'kept-timeout-2',
+      text: 'after kept timeout'
+    })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
     expect(f.start.mock.calls[1]![0].sessionId).toBe(firstSession)
   })
@@ -717,7 +713,11 @@ describe('service bot gateway', () => {
     // cold-starting a second agent.
     f.advance(DEFAULT_SERVICE_BOT_FINISH_MS + 1)
     expect(await api.result(authorization, firstId)).toMatchObject({ status: 'timed_out' })
-    await acceptedId(api, { ...body, clientRequestId: 'live-timeout-2', text: 'after live timeout' })
+    await acceptedId(api, {
+      ...body,
+      clientRequestId: 'live-timeout-2',
+      text: 'after live timeout'
+    })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
     expect(f.start.mock.calls[1]![0].sessionId).toBe(firstSession)
     expect(f.sessionAcceptsTurn).toHaveBeenCalledWith(firstSession)
@@ -1107,7 +1107,13 @@ function toolJournal(): AgentJournalSnapshot {
       item(
         turnItemId,
         2,
-        { kind: 'turn', state: 'completed', outcome: 'success', turnId: 'provider-turn', userItemId },
+        {
+          kind: 'turn',
+          state: 'completed',
+          outcome: 'success',
+          turnId: 'provider-turn',
+          userItemId
+        },
         { kind: 'thread' }
       ),
       toolItem('tool-1', 3),
@@ -1144,7 +1150,8 @@ describe('native turn evidence', () => {
       text: finalText
     })
     expect(await readServiceBotResult(execution, journal(), async () => 'permission')).toEqual({
-      status: 'approval_pending'
+      status: 'approval_pending',
+      progress: { phase: 'attention', updatedAt: expect.any(Number) }
     })
   })
 
@@ -1162,7 +1169,8 @@ describe('native turn evidence', () => {
       text: '图的答案是 42'
     })
     expect(await readServiceBotResult(execution, toolJournal(), async () => 'permission')).toEqual({
-      status: 'approval_pending'
+      status: 'approval_pending',
+      progress: { phase: 'attention', updatedAt: expect.any(Number) }
     })
     const endsOnTool = toolJournal()
     endsOnTool.items.push(toolItem('late-tool', 6))
@@ -1240,7 +1248,8 @@ describe('native turn evidence', () => {
     // never settle as unavailable.
     const unsent = { ...journal(), submissions: [] }
     expect(await readServiceBotResult(execution, unsent, async () => null)).toEqual({
-      status: 'pending'
+      status: 'pending',
+      progress: { phase: 'queued', updatedAt: expect.any(Number) }
     })
     // A provider may leave the message's own end out; the completed turn is still the proof.
     const legacyEnd = journal()
@@ -1254,8 +1263,9 @@ describe('native turn evidence', () => {
     const running = journal()
     const turn = running.items[1]!.body
     if (turn.kind === 'turn') turn.state = 'running'
-    expect(await readServiceBotResult(execution, running, async () => null)).toEqual({
-      status: 'pending'
+    expect(await readServiceBotResult(execution, running, async () => null)).toMatchObject({
+      status: 'pending',
+      progress: { phase: 'working', preview: 'different turn' }
     })
   })
 })
@@ -1359,7 +1369,12 @@ it('opens one visible external conversation per scoped chat and keeps later turn
     'WeChat',
     false
   )
-  await queueOnly.start({ ...execution, clientMessageId: 'third-send' }, 'third', [png], () => permitted)
+  await queueOnly.start(
+    { ...execution, clientMessageId: 'third-send' },
+    'third',
+    [png],
+    () => permitted
+  )
   const third = sendToSession.mock.calls.at(-1)
   expect(third?.[3]).toMatchObject({
     externalService: true,
@@ -1431,9 +1446,9 @@ it('treats a kept writer as alive even with prior death evidence, and a missing 
       replacedRuntime: () => ({ fence: 2, kept: true })
     })
   ).toBe(true)
-  expect(
-    await probe({ getConversation: () => undefined, replacedRuntime: () => undefined })
-  ).toBe(false)
+  expect(await probe({ getConversation: () => undefined, replacedRuntime: () => undefined })).toBe(
+    false
+  )
   expect(
     await probe({
       getConversation: () => ({ ownerObservation: { deathEvidence: null } }),
@@ -1447,7 +1462,10 @@ it('treats a kept writer as alive even with prior death evidence, and a missing 
     })
   ).toBe(false)
   expect(
-    await probe({ getConversation: () => ({ ownerObservation: {} }), replacedRuntime: () => undefined })
+    await probe({
+      getConversation: () => ({ ownerObservation: {} }),
+      replacedRuntime: () => undefined
+    })
   ).toBe(true)
   vi.mocked(requireStructuredHostUnlessShuttingDown).mockRejectedValueOnce(
     new Error('structured_sessions_shutting_down')
@@ -1493,7 +1511,6 @@ it('marks the first message as external and denies owner-only authority without 
   expect(actsForOwner(actors ?? [])).toBe(false)
 })
 
-
 describe('session reset', () => {
   const resetBody = { version: 1 as const, botId: grant.botId }
 
@@ -1510,7 +1527,9 @@ describe('session reset', () => {
     return accepted.requestId
   }
 
-  it('rotates the mapping, keeps the old native session, and resets idempotently', async ({ onTestFinished }) => {
+  it('rotates the mapping, keeps the old native session, and resets idempotently', async ({
+    onTestFinished
+  }) => {
     const path = scratchLedger()
     const f = fixture()
     const api = f.make(path)
@@ -1524,7 +1543,9 @@ describe('session reset', () => {
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2))
     expect(f.start.mock.calls[1]![0].sessionId).not.toBe(firstSession)
     expect(await api.reset(undefined, resetBody)).toMatchObject({ status: 'forbidden' })
-    expect(await api.reset(authorization, { ...resetBody, botId: 'other' })).toMatchObject({ status: 'forbidden' })
+    expect(await api.reset(authorization, { ...resetBody, botId: 'other' })).toMatchObject({
+      status: 'forbidden'
+    })
     expect(await api.reset(authorization, { version: 1 })).toMatchObject({ status: 'invalid' })
   })
 
@@ -1536,24 +1557,39 @@ describe('session reset', () => {
     const ledger = serviceBotLedger(path)
     onTestFinished(ledger.close)
     for (let index = 0; index < 5; index += 1) {
-      if (index > 0) expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'reset' })
+      if (index > 0)
+        expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'reset' })
       await submitAndSettle(api, f, { ...body, clientRequestId: `tg-event-${index}` })
       await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(index + 1))
     }
-    const before = await ledger.execute<{ sessionId: string }[]>({ kind: 'sessions', principal: grant.principal, botId: grant.botId })
+    const before = await ledger.execute<{ sessionId: string }[]>({
+      kind: 'sessions',
+      principal: grant.principal,
+      botId: grant.botId
+    })
     expect(before).toHaveLength(5)
     expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'reset', pruned: 1 })
     expect(f.deleteSession).toHaveBeenCalledTimes(1)
     expect(f.deleteSession.mock.calls[0]![0]).toBe(before[0]!.sessionId)
-    const after = await ledger.execute<{ sessionId: string }[]>({ kind: 'sessions', principal: grant.principal, botId: grant.botId })
+    const after = await ledger.execute<{ sessionId: string }[]>({
+      kind: 'sessions',
+      principal: grant.principal,
+      botId: grant.botId
+    })
     expect(after).toHaveLength(4)
     await submitAndSettle(api, f, { ...body, clientRequestId: 'tg-event-6' })
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(6))
-    const final = await ledger.execute<{ sessionId: string }[]>({ kind: 'sessions', principal: grant.principal, botId: grant.botId })
+    const final = await ledger.execute<{ sessionId: string }[]>({
+      kind: 'sessions',
+      principal: grant.principal,
+      botId: grant.botId
+    })
     expect(final).toHaveLength(5)
   })
 
-  it('aborts the reset when deleting the oldest native session is refused', async ({ onTestFinished }) => {
+  it('aborts the reset when deleting the oldest native session is refused', async ({
+    onTestFinished
+  }) => {
     const path = scratchLedger()
     const f = fixture()
     const api = f.make(path)
@@ -1567,11 +1603,17 @@ describe('session reset', () => {
     }
     f.deleteSession.mockResolvedValue('refused')
     expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'conflict' })
-    const sessions = await ledger.execute<{ sessionId: string }[]>({ kind: 'sessions', principal: grant.principal, botId: grant.botId })
+    const sessions = await ledger.execute<{ sessionId: string }[]>({
+      kind: 'sessions',
+      principal: grant.principal,
+      botId: grant.botId
+    })
     expect(sessions).toHaveLength(5)
   })
 
-  it('returns conflict while the current conversation still owns a turn', async ({ onTestFinished }) => {
+  it('returns conflict while the current conversation still owns a turn', async ({
+    onTestFinished
+  }) => {
     const path = scratchLedger()
     const f = fixture()
     const api = f.make(path)
