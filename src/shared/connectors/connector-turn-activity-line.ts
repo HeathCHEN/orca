@@ -25,6 +25,49 @@ const TOOL_VERBS: Record<string, string> = {
   webfetch: 'Reading'
 }
 
+/** The verbs a reader-facing activity line is made of; a client maps these to its own words. */
+export const CONNECTOR_ACTIVITY_KINDS = [
+  'command',
+  'read',
+  'edit',
+  'write',
+  'search',
+  'web',
+  'handoff',
+  'plan',
+  'tool'
+] as const
+export type ConnectorActivityKind = (typeof CONNECTOR_ACTIVITY_KINDS)[number]
+
+export type ConnectorTurnActivityParts = {
+  kind: ConnectorActivityKind
+  /** The shareable first input line; absent when it is empty or looks like a secret. */
+  detail?: string
+}
+
+const KIND_OF_TOOL: Record<string, ConnectorActivityKind> = {
+  read: 'read',
+  readfile: 'read',
+  view: 'read',
+  viewimage: 'read',
+  edit: 'edit',
+  multiedit: 'edit',
+  applypatch: 'edit',
+  strreplace: 'edit',
+  notebookedit: 'edit',
+  write: 'write',
+  writefile: 'write',
+  grep: 'search',
+  glob: 'search',
+  search: 'search',
+  ls: 'read',
+  list: 'read',
+  webfetch: 'web',
+  websearch: 'web',
+  task: 'handoff',
+  agent: 'handoff'
+}
+
 // Steps whose input is somebody's words (a search, a helper's task): said without it. Same keys.
 const FIXED_LINES = new Map([
   ...[
@@ -78,6 +121,73 @@ export const ACTIVITY_STEP_LEFT_OUT = 'Step left out: it looked like it held a s
 /** A plan step's title as a thread shows it; the agent writes steps freely, so they are filtered as tool input is. */
 export function connectorTurnActivityStepTitle(content: string): string {
   return clipActivityText(shareableText(content)) || ACTIVITY_STEP_LEFT_OUT
+}
+
+type ActivityProbe = {
+  name: string
+  key: string
+  /** The first input line a reader may see; '' when empty or secret. */
+  detail: string
+  command: boolean
+  plan: boolean
+  mcp: { server?: string; tool?: string } | null
+}
+
+/** One read of the tool name and input the parts are made from. */
+function probeActivity(
+  toolName: string | undefined,
+  toolInput: string | undefined
+): ActivityProbe | null {
+  const name = toolName?.trim()
+  if (!name) {
+    return null
+  }
+  const input = (toolInput ?? '').trim().split(/\r?\n/, 1)[0]!.trim()
+  const key = toolKey(name)
+  const mcp = key.startsWith('mcp')
+    ? (() => {
+        const [, server, tool] = name.split('__')
+        return { server, tool }
+      })()
+    : null
+  return {
+    name,
+    key,
+    detail: shareableText(input),
+    command: isCommandToolName(name),
+    plan: PLAN_TOOLS.has(key),
+    mcp
+  }
+}
+
+/**
+ * What a bot's turn is doing now, as the `progress.activity` field of a service-bot result: the
+ * tool class a client names in its own words and the shareable detail it appends.
+ */
+export function connectorTurnActivityParts(
+  toolName: string | undefined,
+  toolInput: string | undefined
+): ConnectorTurnActivityParts | undefined {
+  const probe = probeActivity(toolName, toolInput)
+  if (!probe) {
+    return undefined
+  }
+  const detail = probe.detail ? clipActivityText(probe.detail) : undefined
+  if (probe.command) {
+    return { kind: 'command', ...(detail ? { detail } : {}) }
+  }
+  if (probe.plan) {
+    return { kind: 'plan' }
+  }
+  if (probe.mcp) {
+    // mcp__server__tool: the server is what a reader knows.
+    const server = probe.mcp.server ? shareableText(probe.mcp.server) : ''
+    return { kind: 'tool', ...(server ? { detail: clipActivityText(server) } : {}) }
+  }
+  return {
+    kind: KIND_OF_TOOL[probe.key] ?? 'tool',
+    ...(detail ? { detail } : {})
+  }
 }
 
 /** The agent's words for a command. A mention loses only what makes it notify; an email address keeps its @. */

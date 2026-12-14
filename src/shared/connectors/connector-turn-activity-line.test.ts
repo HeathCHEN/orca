@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   ACTIVITY_STEP_LEFT_OUT,
   connectorTurnActivityLine,
+  connectorTurnActivityParts,
   connectorTurnActivityStepTitle,
   connectorTurnCommand
 } from './connector-turn-activity-line'
@@ -227,5 +228,39 @@ describe('connectorTurnActivityStepTitle', () => {
     expect(connectorTurnActivityStepTitle('Set API_KEY=sk-1234567890abcdef')).toBe(
       ACTIVITY_STEP_LEFT_OUT
     )
+  })
+})
+
+describe('connector turn activity parts', () => {
+  it('publishes the same tool as parts while the line keeps its own wording', () => {
+    expect(connectorTurnActivityLine('bash', 'pnpm test')).toBe('Running a command')
+    expect(connectorTurnActivityLine('view_image', '/tmp/photo.png')).toBe('Looking at photo.png')
+    expect(connectorTurnActivityLine('mcp__slack__post_message', 'hello')).toBe(
+      'Using slack (post message)'
+    )
+    expect(connectorTurnActivityLine('todo_write', '[]')).toBe('Updating the plan')
+    // An input that looks like a secret is left out, keeping only the verb.
+    expect(connectorTurnActivityLine('bash', 'Authorization: Bearer abcdef')).toBe(
+      'Running a command'
+    )
+    expect(connectorTurnActivityLine(undefined, 'x')).toBeUndefined()
+
+    expect(connectorTurnActivityParts('view_image', '/tmp/photo.png')).toEqual({
+      kind: 'read',
+      detail: 'photo.png'
+    })
+    expect(connectorTurnActivityParts('web_search', 'orca telegram')).toEqual({
+      kind: 'web',
+      detail: 'orca telegram'
+    })
+    expect(connectorTurnActivityParts('mcp__slack__post_message', 'hello')).toEqual({
+      kind: 'tool',
+      detail: 'slack'
+    })
+    expect(connectorTurnActivityParts('todo_write', '[]')).toEqual({ kind: 'plan' })
+    expect(connectorTurnActivityParts('bash', 'Authorization: Bearer abcdef')).toEqual({
+      kind: 'command'
+    })
+    expect(connectorTurnActivityParts(undefined, 'x')).toBeUndefined()
   })
 })
