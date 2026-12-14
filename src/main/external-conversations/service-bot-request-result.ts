@@ -37,42 +37,42 @@ export async function readServiceBotResult(
   if (submission?.payloadFingerprint !== execution.fingerprint) {
     return { status: 'result_unavailable' }
   }
-  if (placing.kind === 'shared' && placing.turn) {
-    // A turn cut short only to take a newer send answers that newer send: the older request is
-    // superseded however the journal places it, before the shared end below can call it
-    // unavailable.
-    return placing.turn.turn.steered === true &&
-      readAgentJournalTurnOutcome(placing.turn.turn) === 'cancellation'
-      ? { status: 'superseded' }
-      : placing.turn.turn.state === 'running'
-        ? { status: 'pending' }
-        : { status: 'result_unavailable', settled: true }
-  }
-  if (placing.kind !== 'turn') {
+  // A known shared turn answers this send exactly as its own turn does: a provider that joins a
+  // delivered send as a steer (Claude) places even a completed sole send as shared, and its final
+  // text is still this request's reply. A shared placement with no turn row proves no end.
+  const turn =
+    placing.kind === 'shared'
+      ? placing.turn
+      : placing.kind === 'turn'
+        ? { itemId: placing.itemId, turn: placing.turn }
+        : undefined
+  if (!turn) {
     return { status: 'result_unavailable' }
   }
-  const outcome = readAgentJournalTurnOutcome(placing.turn)
+  const outcome = readAgentJournalTurnOutcome(turn.turn)
   if (outcome && outcome !== 'success') {
     // The turn was cut short only to take a newer request: superseded is terminal, and its
     // answer (if any) belongs to that newer turn, never to this request.
-    return placing.turn.steered === true && outcome === 'cancellation'
+    return turn.turn.steered === true && outcome === 'cancellation'
       ? { status: 'superseded' }
       : { status: 'failed' }
   }
-  if (await asking(placing.itemId)) {
+  if (await asking(turn.itemId)) {
     return { status: 'approval_pending' }
   }
-  if (placing.turn.state === 'running') {
+  if (turn.turn.state === 'running') {
     return { status: 'pending' }
   }
-  if (placing.turn.state !== 'completed' || outcome !== 'success') {
-    return { status: 'result_unavailable' }
+  if (turn.turn.state !== 'completed' || outcome !== 'success') {
+    return placing.kind === 'shared'
+      ? { status: 'result_unavailable', settled: true }
+      : { status: 'result_unavailable' }
   }
   // The reply is the turn's last root assistant message, proven complete. Tool calls and diffs
   // may precede it (a model reading an attached image), but a turn that ends in a tool action
   // has no final prose to return, and earlier assistant text is never forwarded.
   const turnItems = journal.items.filter(
-    (item) => item.turnScope?.kind === 'turn' && item.turnScope.turnItemId === placing.itemId
+    (item) => item.turnScope?.kind === 'turn' && item.turnScope.turnItemId === turn.itemId
   )
   let finalItem: AgentJournalRenderItem | undefined
   let finalBody: AgentJournalMessageItem | undefined
