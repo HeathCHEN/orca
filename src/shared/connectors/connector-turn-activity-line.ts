@@ -29,6 +29,49 @@ const TOOL_VERBS: Record<string, string> = {
   agent: 'Handing off:'
 }
 
+/** The verbs a reader-facing activity line is made of; a client maps these to its own words. */
+export const CONNECTOR_ACTIVITY_KINDS = [
+  'command',
+  'read',
+  'edit',
+  'write',
+  'search',
+  'web',
+  'handoff',
+  'plan',
+  'tool'
+] as const
+export type ConnectorActivityKind = (typeof CONNECTOR_ACTIVITY_KINDS)[number]
+
+export type ConnectorTurnActivityParts = {
+  kind: ConnectorActivityKind
+  /** The shareable first input line; absent when it is empty or looks like a secret. */
+  detail?: string
+}
+
+const KIND_OF_TOOL: Record<string, ConnectorActivityKind> = {
+  read: 'read',
+  readfile: 'read',
+  view: 'read',
+  viewimage: 'read',
+  edit: 'edit',
+  multiedit: 'edit',
+  applypatch: 'edit',
+  strreplace: 'edit',
+  notebookedit: 'edit',
+  write: 'write',
+  writefile: 'write',
+  grep: 'search',
+  glob: 'search',
+  search: 'search',
+  ls: 'read',
+  list: 'read',
+  webfetch: 'web',
+  websearch: 'web',
+  task: 'handoff',
+  agent: 'handoff'
+}
+
 const PLAN_TOOLS = new Set(['todowrite', 'updateplan', 'updatesteps'])
 
 const toolKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, '')
@@ -59,6 +102,73 @@ export function connectorTurnActivityStepTitle(content: string): string {
   return clipActivityText(shareableText(content)) || ACTIVITY_STEP_LEFT_OUT
 }
 
+type ActivityProbe = {
+  name: string
+  key: string
+  /** The first input line a reader may see; '' when empty or secret. */
+  detail: string
+  command: boolean
+  plan: boolean
+  mcp: { server?: string; tool?: string } | null
+}
+
+/** One read of the tool name and input both the line and the parts are made from. */
+function probeActivity(
+  toolName: string | undefined,
+  toolInput: string | undefined
+): ActivityProbe | null {
+  const name = toolName?.trim()
+  if (!name) {
+    return null
+  }
+  const input = (toolInput ?? '').trim().split(/\r?\n/, 1)[0]!.trim()
+  const key = toolKey(name)
+  const mcp = key.startsWith('mcp')
+    ? (() => {
+        const [, server, tool] = name.split('__')
+        return { server, tool }
+      })()
+    : null
+  return {
+    name,
+    key,
+    detail: shareableText(input),
+    command: isCommandToolName(name),
+    plan: PLAN_TOOLS.has(key),
+    mcp
+  }
+}
+
+/**
+ * What a bot's turn is doing now, as the `progress.activity` field of a service-bot result: the
+ * tool class a client names in its own words and the shareable detail it appends.
+ */
+export function connectorTurnActivityParts(
+  toolName: string | undefined,
+  toolInput: string | undefined
+): ConnectorTurnActivityParts | undefined {
+  const probe = probeActivity(toolName, toolInput)
+  if (!probe) {
+    return undefined
+  }
+  const detail = probe.detail ? clipActivityText(probe.detail) : undefined
+  if (probe.command) {
+    return { kind: 'command', ...(detail ? { detail } : {}) }
+  }
+  if (probe.plan) {
+    return { kind: 'plan' }
+  }
+  if (probe.mcp) {
+    // mcp__server__tool: the server is what a reader knows.
+    const server = probe.mcp.server ? shareableText(probe.mcp.server) : ''
+    return { kind: 'tool', ...(server ? { detail: clipActivityText(server) } : {}) }
+  }
+  return {
+    kind: KIND_OF_TOOL[probe.key] ?? 'tool',
+    ...(detail ? { detail } : {})
+  }
+}
+
 /**
  * The line a thread shows for the tool a turn is inside ("Running pnpm test", "Reading
  * slack-edge.ts"), from the status row's tool name and input preview. Local paths become file
@@ -68,31 +178,27 @@ export function connectorTurnActivityLine(
   toolName: string | undefined,
   toolInput: string | undefined
 ): string | undefined {
-  const name = toolName?.trim()
-  if (!name) {
+  const probe = probeActivity(toolName, toolInput)
+  if (!probe) {
     return undefined
   }
-  const input = (toolInput ?? '').trim().split(/\r?\n/, 1)[0]!.trim()
-  const detail = shareableText(input)
-  const key = toolKey(name)
-  if (isCommandToolName(name)) {
+  const { detail } = probe
+  if (probe.command) {
     return clipLine(detail ? `Running ${detail}` : 'Running a command', MAX_COMMAND_ACTIVITY_CHARS)
   }
   let line: string
-  if (PLAN_TOOLS.has(key)) {
+  if (probe.plan) {
     line = 'Updating the plan'
-  } else if (key.startsWith('mcp')) {
-    // mcp__server__tool: the server is what a reader knows.
-    const [, rawServer, rawTool] = name.split('__')
-    const server = rawServer ? shareableText(rawServer) : ''
-    const tool = rawTool ? shareableText(rawTool.replaceAll('_', ' ')) : ''
+  } else if (probe.mcp) {
+    const server = probe.mcp.server ? shareableText(probe.mcp.server) : ''
+    const tool = probe.mcp.tool ? shareableText(probe.mcp.tool.replaceAll('_', ' ')) : ''
     line = server ? `Using ${server}${tool ? ` (${tool})` : ''}` : 'Using a tool'
   } else {
-    const verb = TOOL_VERBS[key]
+    const verb = TOOL_VERBS[probe.key]
     if (verb && detail) {
       line = `${verb} ${detail}`
     } else {
-      const safeName = shareableText(name)
+      const safeName = shareableText(probe.name)
       line = safeName ? `Using ${safeName}` : 'Using a tool'
     }
   }
