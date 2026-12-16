@@ -1,9 +1,13 @@
+import { agentJournalSubmissionKey } from '../../shared/agent-session/journal/agent-session-journal-item-key'
 import type {
   AgentJournalMessageItem,
   AgentJournalRenderItem,
-  AgentJournalSnapshot
+  AgentJournalSnapshot,
+  AgentJournalSubmission,
+  AgentJournalTurnLifecycle
 } from '../../shared/agent-session/journal/agent-session-journal-types'
 import { isRootAgentJournalItem } from '../../shared/agent-session/journal/agent-session-journal-producer'
+import { isQueuedAgentJournalSubmission } from '../../shared/agent-session/requests/agent-session-queued-submission'
 import { readAgentJournalTurnOutcome } from '../../shared/agent-session/lifecycle/records/agent-session-turn-record'
 import { assistantProse } from '../../shared/agent-session/requests/structured-agent-session-assistant-prose'
 import { latestStructuredAgentSessionRequest } from '../../shared/agent-session/requests/structured-agent-session-latest-request'
@@ -101,6 +105,82 @@ function pendingProgress(
   }
 }
 
+/** One request per queued card: the handoff row and its draft are the same send. */
+function sendOperationId(submission: AgentJournalSubmission): string {
+  return submission.queuedMessageId ?? submission.clientMessageId
+}
+
+function claimsTurn(
+  journal: Pick<AgentJournalSnapshot, 'items' | 'submissions'>,
+  submission: AgentJournalSubmission,
+  turnItemId: string,
+  turn: AgentJournalTurnLifecycle
+): boolean {
+  if (submission.dispatchState !== 'accepted' || isQueuedAgentJournalSubmission(submission)) {
+    return false
+  }
+  if (submission.answeredInTurn?.turnItemId === turnItemId) {
+    return true
+  }
+  if (turn.userItemId === agentJournalSubmissionKey(submission.clientMessageId)) {
+    return true
+  }
+  return (
+    submission.providerItemId !== null &&
+    submission.providerItemId === turn.userItemId &&
+    journal.submissions.find((entry) => entry.providerItemId === submission.providerItemId)
+      ?.clientMessageId === submission.clientMessageId
+  )
+}
+
+function isLaterSend(
+  journal: Pick<AgentJournalSnapshot, 'items'>,
+  later: AgentJournalSubmission,
+  laterIndex: number,
+  earlier: AgentJournalSubmission,
+  earlierIndex: number
+): boolean {
+  if (later.submittedAt !== earlier.submittedAt) {
+    return later.submittedAt > earlier.submittedAt
+  }
+  if (
+    later.submittedSequence !== undefined &&
+    earlier.submittedSequence !== undefined &&
+    later.submittedSequence !== earlier.submittedSequence
+  ) {
+    return later.submittedSequence > earlier.submittedSequence
+  }
+  const position = (submission: AgentJournalSubmission) =>
+    journal.items.findIndex(
+      (item) => item.itemId === agentJournalSubmissionKey(submission.clientMessageId)
+    )
+  const laterItem = position(later)
+  const earlierItem = position(earlier)
+  if (laterItem >= 0 && earlierItem >= 0 && laterItem !== earlierItem) {
+    return laterItem > earlierItem
+  }
+  return laterIndex > earlierIndex
+}
+
+/** A turn shared by more than one send answers only the newest one; earlier sends were absorbed. */
+function supersededByLaterSend(
+  journal: Pick<AgentJournalSnapshot, 'items' | 'submissions'>,
+  submission: AgentJournalSubmission,
+  turn: { itemId: string; turn: AgentJournalTurnLifecycle }
+): boolean {
+  const operation = sendOperationId(submission)
+  const ownIndex = journal.submissions.indexOf(submission)
+  return journal.submissions.some((other, index) => {
+    if (other === submission || sendOperationId(other) === operation) {
+      return false
+    }
+    return (
+      claimsTurn(journal, other, turn.itemId, turn.turn) &&
+      isLaterSend(journal, other, index, submission, ownIndex)
+    )
+  })
+}
+
 /** Uses the native host's operation window, which retains the anchored turn and its competing sends. */
 export async function readServiceBotResult(
   execution: ServiceBotExecution,
@@ -147,6 +227,9 @@ export async function readServiceBotResult(
     return turn.turn.steered === true && outcome === 'cancellation'
       ? { status: 'superseded' }
       : { status: 'failed' }
+  }
+  if (placing.kind === 'shared' && submission && supersededByLaterSend(journal, submission, turn)) {
+    return { status: 'superseded' }
   }
   if (await asking(turn.itemId)) {
     const progress = pendingProgress(execution, journal).progress
