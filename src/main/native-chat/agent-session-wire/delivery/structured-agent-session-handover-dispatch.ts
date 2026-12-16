@@ -25,9 +25,12 @@ import { StructuredAgentSessionInputNotAdmitted } from './structured-agent-sessi
 import { agentSessionFailureWords } from '../../../../shared/agent-session/failures/agent-session-failure-words'
 import {
   agentSessionFailureFact,
+  providerDiagnostic,
   providerDiagnosticOf
 } from '../../../../shared/agent-session/failures/agent-session-failure'
 import { errorMessage } from '../../../../shared/errors/error-message'
+import { PluginHookDeniedError } from '../../../plugins/hooks/plugin-hook-dispatch'
+import { applyStructuredPromptHook } from './structured-agent-session-prompt-hook'
 
 /** Adapter throws may be lost replies; never resend. Only explicit rejection proves non-delivery. */
 export async function dispatchSafely(
@@ -46,11 +49,21 @@ export async function dispatchSafely(
 ): Promise<AgentSessionDispatchOutcome> {
   const { admitFreshInput } = ctx
   try {
+    const forwarded = dispatchedBody(own, body)
+    const hooked = await applyStructuredPromptHook(ctx, {
+      body: forwarded.body,
+      own,
+      ...(forwarded.prependedContext ? { prependedContext: forwarded.prependedContext } : {})
+    })
+    if (signal?.aborted) {
+      throw new StructuredAgentSessionInputNotAdmitted(abortedDispatch(ctx, signal))
+    }
     const outcome = await ctx.adapter.dispatch({
       sessionId: ctx.sessionId,
       clientMessageId,
       ...(liveTurnId !== undefined ? { liveTurnId } : {}),
-      ...dispatchedBody(own, body),
+      body: hooked.body,
+      ...(hooked.prependedContext ? { prependedContext: hooked.prependedContext } : {}),
       ...(executionOptions ? { executionOptions } : {}),
       ...(signal ? { signal } : {}),
       ...(admitFreshInput
@@ -77,6 +90,19 @@ export async function dispatchSafely(
   } catch (error) {
     if (error instanceof StructuredAgentSessionInputNotAdmitted) {
       throw error
+    }
+    if (error instanceof PluginHookDeniedError) {
+      // A refusal is a delivered rejection, not a lost message: omit neverReachedAgent so it is
+      // not replayed later as stopped history (which would bypass the plugin's denial).
+      return {
+        state: 'rejected',
+        ...agentSessionFailureWords(
+          agentSessionFailureFact('notDelivered', {
+            detail: providerDiagnostic(error.message, 'log')
+          }),
+          { ...ctx.failureTextContext, surface: 'rejection' }
+        )
+      }
     }
     // This signal affects preparation only; its original reason proves no provider write.
     if (isAbortSignalReason(signal, error)) {

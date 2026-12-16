@@ -50,6 +50,8 @@ export type CompactionPrompt = {
 }
 
 export type StructuredAgentSessionTurnContext = {
+  /** The bot whose home is this workspace, for prompt-hook payloads; absent when unknown. */
+  botOfWorkspace?: (workspaceId: string) => string | null
   /** Read at handover of a person's message; null adds nothing. */
   plan: (
     sessionId: string,
