@@ -14,6 +14,7 @@ import {
   stopOrcadStructuredAgentSessions
 } from '../orcad/host-lifecycle/orcad-lifecycle'
 import type { BackendServiceCleanup } from './service-composition'
+import { startRelayServices } from './post-relay-services'
 import { closeRemoteServerUpdater } from '../runtime/hosts/management/remote-server-updater'
 import { bindOrcadStopTerminalAdmission } from '../orcad/host-lifecycle/managed-stop/orcad-stop-terminal-admission'
 import { beginOrcadIdleExit } from '../orcad/host-lifecycle/idle-exit/orcad-managed-idle-exit-host'
@@ -105,7 +106,6 @@ export async function activateBackendRuntime(
   registerCleanup(() => disposeWatcherProcessAndWait())
   // An update's download, staging and collection must not outlive the host that started them.
   registerCleanup(closeRemoteServerUpdater)
-  const { startOrcadDesktopPushService } = await import('../orcad/host-runtime/orcad-desktop-push')
 
   const runtimeUserDataPath = getAppEnvironment().getPath('userData')
   const { startEventLoopDelayProbe } = await import('../diagnostics/event-loop-delay-probe')
@@ -231,8 +231,10 @@ export async function activateBackendRuntime(
   await repairOrcadDuplicatePtyPanes(profileStore, runtime)
 
   // Status changes must republish session.tabs to paired clients.
-  const getRuntime = () => runtime
-  uninstallHookStatusRepublish = installHookStatusSessionTabsRepublish(agentHookServer, getRuntime)
+  uninstallHookStatusRepublish = installHookStatusSessionTabsRepublish(
+    agentHookServer,
+    () => runtime
+  )
   registerCleanup(runtime.attachAgentStatusStore(agentHookServer))
   host.installDesktopAgentStatusPublisher?.(runtime, agentHookServer, registerCleanup)
 
@@ -295,85 +297,18 @@ export async function activateBackendRuntime(
   rpc.openCommittedAdmission()
   await agentHookServer.openHeldIngress()
   worktreeRemovalLifetime.resume(() => runtime.finishInterruptedWorktreeRemovals())
-  void import('../workspaces/removal/worktree-trash')
-    .then(async ({ collectWorktreeTrashSweepRoots, sweepStaleWorktreeTrash }) =>
-      sweepStaleWorktreeTrash(
-        await collectWorktreeTrashSweepRoots(profileStore.getRepos(), profileStore.getSettings(), {
-          signal: worktreeRemovalLifetime.signal
-        }),
-        { signal: worktreeRemovalLifetime.signal }
+  void import('../workspaces/removal/worktree-trash-startup').then(
+    ({ sweepStaleWorktreeTrashForStore }) =>
+      sweepStaleWorktreeTrashForStore(
+        profileStore.getRepos(),
+        profileStore.getSettings(),
+        worktreeRemovalLifetime.signal
       )
-    )
-    .catch((error) => {
-      console.warn('[worktrees] Failed to sweep leftover worktree directories:', error)
-    })
+  )
   const { automations } = startOrcadSchedulers(runtime, profileStore, usageClients, registerCleanup)
   connector.connect()
   relay.start(rpc)
-  // Start the service-bot listeners only after the kept-writer sources are reconciled
-  // (held ingress opened, connector connected, provider relay started): the first
-  // keptSessions() a listener's ready() asks for must see the real kept set, not a
-  // pre-reconcile empty one.
-  const serviceBotConfig = process.env.ORCA_SERVICE_BOT_CONFIG
-  let serviceBot: { close: () => Promise<void> } | null = null
-  if (serviceBotConfig) {
-    const { serviceBotStateDirectory, startServiceBotSockets } =
-      await import('../external-conversations/service-bot-socket')
-    const { nativeServiceBotBackend, serviceBotMediaDirectory } =
-      await import('../external-conversations/service-bot-request-native')
-    const { allowsServiceBot, assertServiceBotScope, serviceBotTarget } =
-      await import('../external-conversations/service-bot-scope')
-    try {
-      serviceBot = await startServiceBotSockets(
-        serviceBotConfig,
-        runtimeUserDataPath,
-        async (config) => {
-          const home = { botId: config.botId, folderWorkspaceId: config.folderWorkspaceId }
-          const routeAvailable = () => {
-            const bots = runtime.bots.list()
-            const workspace = runtime
-              .requireStore()
-              .getFolderWorkspaces?.()
-              ?.find((entry) => entry.id === home.folderWorkspaceId)
-            const target = serviceBotTarget(bots, home.botId, home.folderWorkspaceId)
-            return (
-              runtime.bots.enabled() &&
-              target !== undefined &&
-              allowsServiceBot(target, { allowFullAccess: config.allowFullAccess === true }) &&
-              workspace?.folderPath === config.workspacePath &&
-              !workspace.connectionId
-            )
-          }
-          if (!routeAvailable())
-            throw new Error('Service bot workspace or access policy does not match')
-          await assertServiceBotScope(config.profilePath, config.workspacePath)
-          return {
-            routeAvailable,
-            backend: nativeServiceBotBackend(
-              runtime,
-              () => (routeAvailable() ? home : null),
-              () => assertServiceBotScope(config.profilePath, config.workspacePath),
-              serviceBotMediaDirectory(serviceBotStateDirectory(config.profilePath, config.name)),
-              config.channel,
-              config.steer !== false
-            )
-          }
-        }
-      )
-    } catch (error) {
-      // A leftover or already-served socket must not block the whole runtime from starting.
-      // Fail closed: no listener, the path is left as it was, and the reason is reported.
-      console.error(
-        '[service-bot] listener disabled:',
-        error instanceof Error ? error.message : 'unknown error'
-      )
-      serviceBot = null
-    }
-    if (serviceBot) {
-      registerCleanup(serviceBot.close)
-    }
-  }
-  startOrcadDesktopPushService(runtime, rpc)
+  const serviceBot = await startRelayServices(runtime, rpc, runtimeUserDataPath, registerCleanup)
   console.error(`[orcad] ${describeOrcadBindExposure(bindHost)}`)
 
   const readiness = await buildOrcadServeReadiness({
