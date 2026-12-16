@@ -31,6 +31,7 @@ export async function attachOrcadRuntimeServices(args: {
   store: Store
   userDataPath: string
   registerCleanup: (cleanup: BackendServiceCleanup) => void
+  headlessPlugins: boolean
   openBrowser?: OpenAccountBrowser
   attachAccounts: () => void
 }): ReturnType<typeof installOrcadRelayAndAccount> {
@@ -90,6 +91,10 @@ export async function attachOrcadRuntimeServices(args: {
   const { watchRemovedRuntimeEnvironmentTransports } =
     await import('../../runtime/environments/catalog/runtime-environment-removed-transports')
   registerCleanup(watchRemovedRuntimeEnvironmentTransports(userDataPath))
+  if (args.headlessPlugins) {
+    const { installOrcadPluginHost } = await import('./orcad-plugin-host')
+    await installOrcadPluginHost({ runtime, store, userDataPath, registerCleanup })
+  }
   return services
 }
 

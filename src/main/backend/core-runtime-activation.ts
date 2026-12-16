@@ -10,10 +10,7 @@ import { installBackendProviderRoutes, prepareBackendDaemon } from './core-daemo
 import { prepareWorktreeRemovalsForStore } from '../workspaces/removal/worktree-removal-records-load'
 import { worktreeRemovalLifetime } from '../workspaces/removal/worktree-removal-lifetime'
 import { getAppEnvironment } from '../../shared/app-lifecycle/app-environment'
-import {
-  describeOrcadBindExposure,
-  resolveOrcadBindHost
-} from '../../shared/remote-runtime/orcad-lifecycle/orcad-bind-address'
+import { resolveOrcadBindHost } from '../../shared/remote-runtime/orcad-lifecycle/orcad-bind-address'
 import {
   startOrcadAgentSessionRecordStoreOpen,
   stopOrcadStructuredAgentSessions
@@ -142,7 +139,6 @@ export async function activateBackendRuntime(
   })
   // An update's download, staging and collection must not outlive the host that started them.
   registerCleanup(closeRemoteServerUpdater)
-  const { startOrcadDesktopPushService } = await import('../orcad/host-runtime/orcad-desktop-push')
 
   const runtimeUserDataPath = getAppEnvironment().getPath('userData')
   const { startEventLoopDelayProbe } = await import('../diagnostics/event-loop-delay-probe')
@@ -338,6 +334,7 @@ export async function activateBackendRuntime(
     chatJournal.open
   )
   const { relay, orcaAccount } = await attachOrcadRuntimeServices({
+    headlessPlugins: !isDesktop && !host.callPluginDesktop,
     openBrowser: host.openBrowser,
     runtime,
     store: profileStore,
@@ -487,12 +484,11 @@ export async function activateBackendRuntime(
   )
   connector.connect()
   relay.start(rpc, host.relayNetwork?.(), host.publishRelayStatus)
-  const serviceBot = await startRelayServices(runtime, runtimeUserDataPath, registerCleanup)
-  startOrcadDesktopPushService(runtime, rpc, host.desktopPairing?.executionHostPushCoverage)
-  if (bindHost !== null) {
-    console.error(`[orcad] ${describeOrcadBindExposure(bindHost)}`)
-  }
-
+  const serviceBot = await startRelayServices(runtime, runtimeUserDataPath, registerCleanup, {
+    host,
+    rpc,
+    bindHost
+  })
   const readiness = await buildOrcadServeReadiness({
     options: host.options,
     host: runtime.parts.host,
