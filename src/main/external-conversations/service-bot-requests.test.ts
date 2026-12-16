@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- Why: one fork-only service-bot harness covers the ledger, HTTP and reset paths together; splitting would duplicate its mocks. */
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync } from 'node:fs'
@@ -125,7 +126,9 @@ async function acceptedId(
 ) {
   const accepted = await api.submit(authorization, input)
   expect(accepted).toMatchObject({ status: 'accepted', clientRequestId: input.clientRequestId })
-  if (!('requestId' in accepted)) throw new Error('expected accepted request')
+  if (!('requestId' in accepted)) {
+    throw new Error('expected accepted request')
+  }
   return accepted.requestId
 }
 
@@ -493,22 +496,24 @@ describe('service bot gateway', () => {
     )
     await once(listener, 'listening')
     const address = listener.address()
-    if (!address || typeof address === 'string') throw new Error('expected loopback address')
+    if (!address || typeof address === 'string') {
+      throw new Error('expected loopback address')
+    }
     const origin = `http://127.0.0.1:${address.port}`
-    const sent = await fetch(origin + '/v1/requests', {
+    const sent = await fetch(`${origin}/v1/requests`, {
       method: 'POST',
       headers: { 'content-type': 'application/json; charset=UTF-8', authorization },
       body: JSON.stringify(body)
     })
     expect(sent.status).toBe(202)
     const accepted = await sent.json()
-    const denied = await fetch(origin + '/v1/requests/' + accepted.requestId)
+    const denied = await fetch(`${origin}/v1/requests/${accepted.requestId}`)
     expect(denied.status).toBe(403)
-    const recovered = await fetch(origin + '/v1/recovery/' + body.clientRequestId, {
+    const recovered = await fetch(`${origin}/v1/recovery/${body.clientRequestId}`, {
       headers: { authorization }
     })
     expect(await recovered.json()).toEqual(accepted)
-    const result = await fetch(origin + '/v1/requests/' + accepted.requestId, {
+    const result = await fetch(`${origin}/v1/requests/${accepted.requestId}`, {
       headers: { authorization }
     })
     expect(result.headers.get('Cache-Control')).toBe('no-store')
@@ -772,8 +777,11 @@ describe('service bot gateway', () => {
       explicit.advance(2)
       expect(await shorter.result(authorization, shorterId)).toMatchObject({ status: 'timed_out' })
     } finally {
-      if (previous === undefined) delete process.env.ORCA_SERVICE_BOT_FINISH_MS
-      else process.env.ORCA_SERVICE_BOT_FINISH_MS = previous
+      if (previous === undefined) {
+        delete process.env.ORCA_SERVICE_BOT_FINISH_MS
+      } else {
+        process.env.ORCA_SERVICE_BOT_FINISH_MS = previous
+      }
     }
   })
 
@@ -1162,8 +1170,10 @@ describe('native turn evidence', () => {
     })
     // The provider may end the message on its turn row; a completed turn is still the proof.
     const legacyEnd = toolJournal()
-    const legacyFinal = legacyEnd.items[legacyEnd.items.length - 1]!
-    if (legacyFinal.body.kind === 'message') delete legacyFinal.body.completedAt
+    const legacyFinal = legacyEnd.items.at(-1)!
+    if (legacyFinal.body.kind === 'message') {
+      delete legacyFinal.body.completedAt
+    }
     expect(await readServiceBotResult(execution, legacyEnd, async () => null)).toEqual({
       status: 'done',
       text: '图的答案是 42'
@@ -1185,7 +1195,7 @@ describe('native turn evidence', () => {
       settled: true
     })
     const mixed = toolJournal()
-    const last = mixed.items[mixed.items.length - 1]!
+    const last = mixed.items.at(-1)!
     if (last.body.kind === 'message') {
       last.body.blocks = [{ type: 'image-ref', path: '/tmp/photo.png' }]
     }
@@ -1195,7 +1205,7 @@ describe('native turn evidence', () => {
     })
   })
 
-  it('rejects a shortened reply and wrong fingerprint, and still answers a shared completed turn', async () => {
+  it('rejects a shortened reply and wrong fingerprint, and attributes a shared turn to its newest send', async () => {
     const shortened = journal()
     shortened.items[2]!.shortened = true
     expect(await readServiceBotResult(execution, shortened, async () => null)).toEqual({
@@ -1207,8 +1217,8 @@ describe('native turn evidence', () => {
     expect(await readServiceBotResult(execution, edited, async () => null)).toEqual({
       status: 'result_unavailable'
     })
-    // A provider that joins the send as a steer places its completed turn shared; a second
-    // submission in that turn does not starve the request of the turn's finished final text.
+    // Two sends answered by one completed turn: only the newest owns its final text; the earlier
+    // send was absorbed into it and settles terminal as superseded.
     const shared = journal()
     const other: AgentJournalSubmission = {
       ...shared.submissions[0]!,
@@ -1217,6 +1227,10 @@ describe('native turn evidence', () => {
     }
     shared.submissions.push(other)
     expect(await readServiceBotResult(execution, shared, async () => null)).toEqual({
+      status: 'superseded'
+    })
+    const newer: ServiceBotExecution = { ...execution, clientMessageId: 'another-send' }
+    expect(await readServiceBotResult(newer, shared, async () => null)).toEqual({
       status: 'done',
       text: finalText
     })
@@ -1256,7 +1270,9 @@ describe('native turn evidence', () => {
     // A provider may leave the message's own end out; the completed turn is still the proof.
     const legacyEnd = journal()
     const reply = legacyEnd.items[2]!.body
-    if (reply.kind === 'message') delete reply.completedAt
+    if (reply.kind === 'message') {
+      delete reply.completedAt
+    }
     expect(await readServiceBotResult(execution, legacyEnd, async () => null)).toEqual({
       status: 'done',
       text: finalText
@@ -1264,7 +1280,9 @@ describe('native turn evidence', () => {
     // Until that turn completes, no text is returned even if a message row is complete.
     const running = journal()
     const turn = running.items[1]!.body
-    if (turn.kind === 'turn') turn.state = 'running'
+    if (turn.kind === 'turn') {
+      turn.state = 'running'
+    }
     expect(await readServiceBotResult(execution, running, async () => null)).toMatchObject({
       status: 'pending',
       progress: { phase: 'working', preview: 'different turn' }
@@ -1523,7 +1541,9 @@ describe('session reset', () => {
   ): Promise<string> {
     const accepted = await api.submit(authorization, input)
     expect(accepted).toMatchObject({ status: 'accepted' })
-    if (!('requestId' in accepted)) throw new Error('expected accepted request')
+    if (!('requestId' in accepted)) {
+      throw new Error('expected accepted request')
+    }
     f.result.mockResolvedValue({ status: 'done', text: 'ok' })
     expect(await api.result(authorization, accepted.requestId)).toMatchObject({ status: 'done' })
     return accepted.requestId
@@ -1559,8 +1579,9 @@ describe('session reset', () => {
     const ledger = serviceBotLedger(path)
     onTestFinished(ledger.close)
     for (let index = 0; index < 5; index += 1) {
-      if (index > 0)
+      if (index > 0) {
         expect(await api.reset(authorization, resetBody)).toMatchObject({ status: 'reset' })
+      }
       await submitAndSettle(api, f, { ...body, clientRequestId: `tg-event-${index}` })
       await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(index + 1))
     }
@@ -1599,7 +1620,9 @@ describe('session reset', () => {
     const ledger = serviceBotLedger(path)
     onTestFinished(ledger.close)
     for (let index = 0; index < 5; index += 1) {
-      if (index > 0) await api.reset(authorization, resetBody)
+      if (index > 0) {
+        await api.reset(authorization, resetBody)
+      }
       await submitAndSettle(api, f, { ...body, clientRequestId: `tg-refused-${index}` })
       await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(index + 1))
     }
