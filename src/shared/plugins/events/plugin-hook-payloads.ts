@@ -97,9 +97,16 @@ export const agentLaunchBeforeHookPayloadSchema = lazyZodSchema(() =>
 
 export const agentPromptBeforeHookPayloadSchema = lazyZodSchema(() =>
   z.object({
-    /** The agent running in the terminal, when Orca knows it. */
+    /** The agent handling the prompt, when Orca knows it (for example `dsh`, `claude` or `codex`). */
     agent: z.string().min(1).max(64).nullable(),
-    terminalId: z.string().min(1).max(PLUGIN_TERMINAL_ID_MAX_LENGTH),
+    /** The terminal receiving a terminal prompt; absent for a native chat or bot session prompt. */
+    terminalId: z.string().min(1).max(PLUGIN_TERMINAL_ID_MAX_LENGTH).optional(),
+    /** The structured agent session receiving a native chat or bot prompt; absent for a terminal prompt. */
+    sessionId: z.string().min(1).max(2048).optional(),
+    /** The workspace the structured session belongs to, when Orca knows it. */
+    workspaceId: z.string().min(1).max(2048).optional(),
+    /** The bot whose home holds a bot chat session, when Orca knows it. */
+    botId: z.string().min(1).max(2048).nullable().optional(),
     prompt: z.string().max(TERMINAL_INPUT_MAX_BYTES),
     /** `launch`: the prompt an agent starts with; `driving`/`orchestration` as for `terminal.send`. */
     inputKind: z.enum(['driving', 'orchestration', 'launch'])
@@ -183,7 +190,7 @@ export const PLUGIN_HOOK_SPECS = {
     mutable: ['prompt'],
     deadlineMs: PLUGIN_HOOK_DEFAULT_DEADLINE_MS,
     summary:
-      'Orca is about to submit a prompt to an agent in a terminal: a launch prompt, an orchestration dispatch, an issue or task prompt, or a prompt sent with `orca terminal send`. A prompt a person submits is never hooked, and writes to one terminal stay in order while it decides. Rewrite `prompt` with `next`, or return `{ deny }` to refuse it.'
+      'Orca is about to submit a prompt to an agent: a terminal prompt (a launch prompt, an orchestration dispatch, an issue or task prompt, or a prompt sent with `orca terminal send`), or a native chat, ACP or bot session message before it reaches the agent. A prompt a person types directly into a terminal is never hooked, and writes to one terminal stay in order while it decides. Rewrite `prompt` with `next`, or return `{ deny }` to refuse it.'
   },
   'agent.tool.before': {
     payload: agentToolBeforeHookPayloadSchema,
