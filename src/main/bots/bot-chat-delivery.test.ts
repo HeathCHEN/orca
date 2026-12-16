@@ -58,15 +58,31 @@ describe('bot chat delivery', () => {
 
   it('sends two busy-session requests as distinct steers with images together', async () => {
     const h = harness()
-    const first = await deliver(h.host, h.turnHost, 'bot-1', 'session-1', '20秒后回复123', undefined, {
-      externalService: true,
-      steer: true
-    })
-    const second = await deliver(h.host, h.turnHost, 'bot-1', 'session-1', '马上回复456', undefined, {
-      externalService: true,
-      steer: true,
-      images: [{ path: '/tmp/steer.png' }]
-    })
+    const first = await deliver(
+      h.host,
+      h.turnHost,
+      'bot-1',
+      'session-1',
+      '20秒后回复123',
+      undefined,
+      {
+        externalService: true,
+        steer: true
+      }
+    )
+    const second = await deliver(
+      h.host,
+      h.turnHost,
+      'bot-1',
+      'session-1',
+      '马上回复456',
+      undefined,
+      {
+        externalService: true,
+        steer: true,
+        images: [{ path: '/tmp/steer.png' }]
+      }
+    )
     expect(h.messages.map((message) => message.delivery)).toEqual([undefined, undefined])
     expect(h.messages[0]?.envelope.clientOperationId).not.toBe(
       h.messages[1]?.envelope.clientOperationId

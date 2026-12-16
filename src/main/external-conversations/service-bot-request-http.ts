@@ -1,8 +1,5 @@
 import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http'
-import {
-  MAX_SERVICE_BOT_BODY_BYTES,
-  type serviceBotRequests
-} from './service-bot-requests'
+import { MAX_SERVICE_BOT_BODY_BYTES, type serviceBotRequests } from './service-bot-requests'
 
 // The text budget plus the bounded base64 images; the parser stops before auth either way.
 const MAX_BODY_BYTES = MAX_SERVICE_BOT_BODY_BYTES
@@ -46,7 +43,8 @@ const httpStatus: Record<string, number> = {
 }
 
 function respond(response: ServerResponse, result: { status: string }) {
-  const retry = result.status === 'busy' || result.status === 'unavailable' ? { 'Retry-After': '1' } : {}
+  const retry =
+    result.status === 'busy' || result.status === 'unavailable' ? { 'Retry-After': '1' } : {}
   response.writeHead(httpStatus[result.status] ?? 200, {
     'Content-Type': 'application/json',
     'Cache-Control': 'no-store',

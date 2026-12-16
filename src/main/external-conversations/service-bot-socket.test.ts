@@ -239,7 +239,10 @@ describe.skipIf(process.platform !== 'linux')('private service bot socket', () =
               res.on('error', reject)
               res.on('end', () => {
                 try {
-                  resolve({ code: res.statusCode, body: JSON.parse(Buffer.concat(parts).toString()) })
+                  resolve({
+                    code: res.statusCode,
+                    body: JSON.parse(Buffer.concat(parts).toString())
+                  })
                 } catch (error) {
                   reject(error)
                 }
@@ -278,13 +281,19 @@ describe.skipIf(process.platform !== 'linux')('private service bot socket', () =
         })
         expect(accepted.code).toBe(202)
       }
-      const cross = await f.call(f.entries[1]!.socket, f.entries[1]!.credential, 'POST', '/v1/requests', {
-        version: 1,
-        clientRequestId: 'cross-bot',
-        botId: f.entries[0]!.config.botId,
-        sessionKey: f.entries[0]!.config.sessionKey,
-        text: 'synthetic'
-      })
+      const cross = await f.call(
+        f.entries[1]!.socket,
+        f.entries[1]!.credential,
+        'POST',
+        '/v1/requests',
+        {
+          version: 1,
+          clientRequestId: 'cross-bot',
+          botId: f.entries[0]!.config.botId,
+          sessionKey: f.entries[0]!.config.sessionKey,
+          text: 'synthetic'
+        }
+      )
       expect(cross.code).toBe(403)
     } finally {
       await listener?.close()
@@ -310,8 +319,11 @@ describe.skipIf(process.platform !== 'linux')('private service bot socket', () =
         'non-negative integer'
       )
     } finally {
-      if (previous === undefined) delete process.env.ORCA_SERVICE_BOT_MAX_CONCURRENT
-      else process.env.ORCA_SERVICE_BOT_MAX_CONCURRENT = previous
+      if (previous === undefined) {
+        delete process.env.ORCA_SERVICE_BOT_MAX_CONCURRENT
+      } else {
+        process.env.ORCA_SERVICE_BOT_MAX_CONCURRENT = previous
+      }
     }
   })
 
@@ -354,8 +366,11 @@ describe.skipIf(process.platform !== 'linux')('private service bot socket', () =
       expect(admitted.code).toBe(202)
     } finally {
       await listener?.close()
-      if (previous === undefined) delete process.env.ORCA_SERVICE_BOT_MAX_CONCURRENT
-      else process.env.ORCA_SERVICE_BOT_MAX_CONCURRENT = previous
+      if (previous === undefined) {
+        delete process.env.ORCA_SERVICE_BOT_MAX_CONCURRENT
+      } else {
+        process.env.ORCA_SERVICE_BOT_MAX_CONCURRENT = previous
+      }
     }
   })
 })

@@ -81,10 +81,10 @@ export function nativeServiceBotBackend(
   const serviceText = serviceTextFor(channel)
   const approved = (botId: string) => {
     const route = home()
-    if (!route || route.botId !== botId || !runtime.bots.enabled()) {
+    if (!route || route.botId !== botId || !runtime.parts.bots.records.enabled()) {
       return undefined
     }
-    return runtime.bots
+    return runtime.parts.bots.records
       .list()
       .find(
         (bot) =>
@@ -107,11 +107,16 @@ export function nativeServiceBotBackend(
     },
     deleteSession: async (sessionId) => {
       const result = await deleteOrcaChat(runtime, sessionId)
-      if (result.outcome === 'deleted') return 'deleted'
-      if (result.outcome === 'refused' && result.reason === 'not-found') return 'not-found'
+      if (result.outcome === 'deleted') {
+        return 'deleted'
+      }
+      if (result.outcome === 'refused' && result.reason === 'not-found') {
+        return 'not-found'
+      }
       return 'refused'
     },
-    sessionAcceptsTurn: async (sessionId) => {      let host: Awaited<ReturnType<typeof requireStructuredHostUnlessShuttingDown>>
+    sessionAcceptsTurn: async (sessionId) => {
+      let host: Awaited<ReturnType<typeof requireStructuredHostUnlessShuttingDown>>
       try {
         host = await requireStructuredHostUnlessShuttingDown(runtime)
       } catch {
@@ -121,10 +126,16 @@ export function nativeServiceBotBackend(
       // A writer kept alive across the replaced runtime is the same agent still running its turn:
       // nothing ended, so prior death evidence must not fence it.
       const replaced = host.deps.store.replacedRuntime?.(sessionId)
-      if (replaced?.kept === true) return true
+      if (replaced?.kept === true) {
+        return true
+      }
       const record = host.deps.store.getConversation(sessionId)
-      if (!record) return false
-      if (record.ownerObservation?.deathEvidence) return false
+      if (!record) {
+        return false
+      }
+      if (record.ownerObservation?.deathEvidence) {
+        return false
+      }
       // A conversation opened by a runtime this process replaced cannot accept a new turn unless
       // its writer was kept alive; fencing it here avoids a first-request 120s timeout.
       return !replaced
@@ -160,7 +171,9 @@ export function nativeServiceBotBackend(
           current.permissionMode === bot.permissionMode
         )
       }
-      if (!beforeDelivery()) return 'not_started'
+      if (!beforeDelivery()) {
+        return 'not_started'
+      }
       const run: BotRunFields = {
         ...origin,
         ...(media.length ? { images: media } : {}),
@@ -215,8 +228,10 @@ export function nativeServiceBotBackend(
       if (!host.deps.store.getConversation(execution.sessionId)) {
         return { status: 'pending' }
       }
-      const owner = botOfSession(runtime.bots, execution.sessionId, host)
-      if (!owner) return { status: 'pending' }
+      const owner = botOfSession(runtime.parts.bots.records, execution.sessionId, host)
+      if (!owner) {
+        return { status: 'pending' }
+      }
       if (owner.id !== execution.botId) {
         return { status: 'result_unavailable' }
       }
@@ -228,7 +243,7 @@ export function nativeServiceBotBackend(
       )
       const result = await readServiceBotResult(execution, observed.journal, observed.asking)
       return approved(execution.botId) &&
-        botOfSession(runtime.bots, execution.sessionId, host)?.id === execution.botId
+        botOfSession(runtime.parts.bots.records, execution.sessionId, host)?.id === execution.botId
         ? result
         : { status: 'pending' }
     }

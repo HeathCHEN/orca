@@ -86,8 +86,12 @@ export function serviceBotAdmission(limit: number): ServiceBotAdmission {
       await previous
       try {
         let locked = 0
-        for (const gateway of gateways) locked += await gateway.lockedCount()
-        if (locked >= limit) return { admitted: false }
+        for (const gateway of gateways) {
+          locked += await gateway.lockedCount()
+        }
+        if (locked >= limit) {
+          return { admitted: false }
+        }
         return { admitted: true, value: await work() }
       } finally {
         release()
@@ -130,7 +134,9 @@ async function readConfig(path: string, uid: number): Promise<ServiceBotSocketCo
     }
     const data = Buffer.alloc(MAX_CONFIG_BYTES + 1)
     const { bytesRead } = await file.read(data, 0, data.length, 0)
-    if (bytesRead > MAX_CONFIG_BYTES) throw new Error('Service bot config exceeds the size limit')
+    if (bytesRead > MAX_CONFIG_BYTES) {
+      throw new Error('Service bot config exceeds the size limit')
+    }
     const parsed = Config.safeParse(JSON.parse(data.subarray(0, bytesRead).toString('utf8')))
     if (!parsed.success) {
       throw new Error('Service bot config schema is invalid')
@@ -165,8 +171,9 @@ async function socketUnoccupied(path: string): Promise<boolean> {
     await lstat(path)
     return false
   } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
       return true
+    }
     throw error
   }
 }
@@ -337,7 +344,9 @@ export async function startServiceBotSockets(
     | Promise<{ backend: ServiceBotBackend; routeAvailable: () => boolean }>
     | { backend: ServiceBotBackend; routeAvailable: () => boolean }
 ): Promise<{ close: () => Promise<void> } | null> {
-  if (!configPath) return null
+  if (!configPath) {
+    return null
+  }
   const uid = process.geteuid?.()
   if (process.platform !== 'linux' || uid === undefined) {
     throw new Error('Service bot socket requires a Linux host')
@@ -384,7 +393,9 @@ export async function startServiceBotSockets(
         admission,
         true
       )
-      if (listener) listeners.push(listener)
+      if (listener) {
+        listeners.push(listener)
+      }
     }
   } catch (error) {
     await Promise.allSettled(listeners.map((listener) => listener.close()))

@@ -66,7 +66,14 @@ export function botRunAdmission(
 /** A message to a bot's session, as native chat sends it. */
 export function botMessageBody(
   text: string,
-  { memorySource, triggeredBy, automationRun, externalService, images = [], quoted = [] }: BotRunFields = {}
+  {
+    memorySource,
+    triggeredBy,
+    automationRun,
+    externalService,
+    images = [],
+    quoted = []
+  }: BotRunFields = {}
 ): StructuredAgentSessionFirstMessage['body'] {
   const imageBlocks = images.map(({ path }) => ({ type: 'image-ref' as const, path }))
   // A run's text is its owner's prompt, then Orca's words on the event and what others wrote.

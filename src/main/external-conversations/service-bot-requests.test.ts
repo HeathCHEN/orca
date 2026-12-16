@@ -37,7 +37,9 @@ import { observeStructuredSend } from '../native-chat/agent-session-wire/deliver
 vi.mock('../bots/chats/bot-conversations', () => ({ startExternalBotConversation: vi.fn() }))
 vi.mock('../bots/chats/bot-chat-session', () => ({ runtimeBotChats: vi.fn() }))
 vi.mock('../bots/chats/bot-session-tabs', () => ({ botOfSession: vi.fn() }))
-vi.mock('../bots/hosts/bot-structured-host', () => ({ requireStructuredHostUnlessShuttingDown: vi.fn() }))
+vi.mock('../bots/hosts/bot-structured-host', () => ({
+  requireStructuredHostUnlessShuttingDown: vi.fn()
+}))
 vi.mock(
   '../native-chat/agent-session-wire/delivery/structured-agent-session-send-observation',
   () => ({
@@ -1325,7 +1327,7 @@ it('opens one visible external conversation per scoped chat and keeps later turn
   const folderWorkspaceId = 'dedicated-bot-workspace'
   const bot = { id: grant.botId, folderWorkspaceId, agent: 'dsh', paused: false }
   const runtime = {
-    bots: { enabled: () => true, list: () => [bot] }
+    parts: { bots: { records: { enabled: () => true, list: () => [bot] } } }
   } as unknown as Parameters<typeof nativeServiceBotBackend>[0]
   let permitted = true
   let hasChat = false
@@ -1410,7 +1412,7 @@ it('verifies ownership before reading the conversation turn', async () => {
   const folderWorkspaceId = 'dedicated-bot-workspace'
   const bot = { id: grant.botId, folderWorkspaceId, agent: 'dsh', paused: false }
   const runtime = {
-    bots: { enabled: () => true, list: () => [bot] }
+    parts: { bots: { records: { enabled: () => true, list: () => [bot] } } }
   } as unknown as Parameters<typeof nativeServiceBotBackend>[0]
   const backend = nativeServiceBotBackend(
     runtime,
@@ -1442,7 +1444,7 @@ it('treats a kept writer as alive even with prior death evidence, and a missing 
   const folderWorkspaceId = 'dedicated-bot-workspace'
   const bot = { id: grant.botId, folderWorkspaceId, agent: 'dsh', paused: false }
   const runtime = {
-    bots: { enabled: () => true, list: () => [bot] }
+    parts: { bots: { records: { enabled: () => true, list: () => [bot] } } }
   } as unknown as Parameters<typeof nativeServiceBotBackend>[0]
   const mediaDir = join(mkdtempSync(join(tmpdir(), 'orca-bot-probe-')), 'media')
   const backend = nativeServiceBotBackend(
@@ -1497,7 +1499,7 @@ it('reads the kept set fresh on every call so a late kept attach is not cached a
   const folderWorkspaceId = 'dedicated-bot-workspace'
   const bot = { id: grant.botId, folderWorkspaceId, agent: 'dsh', paused: false }
   const runtime = {
-    bots: { enabled: () => true, list: () => [bot] }
+    parts: { bots: { records: { enabled: () => true, list: () => [bot] } } }
   } as unknown as Parameters<typeof nativeServiceBotBackend>[0]
   const mediaDir = join(mkdtempSync(join(tmpdir(), 'orca-bot-kept-')), 'media')
   let kept = false

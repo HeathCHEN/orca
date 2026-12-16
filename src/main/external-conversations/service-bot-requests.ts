@@ -1,263 +1,46 @@
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { createStructuredAgentSessionOperationId } from '../../shared/agent-session/lifecycle/operations/structured-agent-session-mutation'
-import type { ConnectorActivityKind } from '../../shared/connectors/connector-turn-activity-line'
-import { detectImageFileSignature } from '../../shared/file-content/image-file-signature'
 import { serviceBotLedger, type ServiceBotRow } from './service-bot-ledger'
-
-export const SERVICE_BOT_VERSION = 1
-export const MAX_SERVICE_BOT_TEXT_BYTES = 16 * 1024
-/** One request may carry a few images; each is base64 in JSON, so the body budget covers them. */
-export const MAX_SERVICE_BOT_IMAGES = 4
-export const MAX_SERVICE_BOT_IMAGE_BYTES = 8 * 1024 * 1024
-export const MAX_SERVICE_BOT_BODY_BYTES =
-  MAX_SERVICE_BOT_TEXT_BYTES * 6 + Math.ceil((MAX_SERVICE_BOT_IMAGE_BYTES * 4) / 3) + 64 * 1024
-
-/** Shared admission across listeners; `busy` while the configured number of turns is in flight. */
-export type ServiceBotAdmission = {
-  run: <T>(work: () => Promise<T>) => Promise<{ admitted: true; value: T } | { admitted: false }>
-}
-
-export type ServiceBotGrant = {
-  principal: string
-  tokenSha256: string
-  botId: string
-  sessionKey: string
-}
-
-export type ServiceBotExecution = {
-  botId: string
-  sessionId: string
-  clientMessageId: string
-  fingerprint: string
-}
-
-type ClaimAdmission = {
-  inserted: boolean
-  sessionId: string
-  row?: ServiceBotRow
-  blocked?: string
-  retry?: boolean
-}
-
-export type ServiceBotProgressPhase = 'queued' | 'working' | 'attention'
-
-/** What the running turn is doing, in a client's own words: the connector's tool classes. */
-export type ServiceBotProgressActivity = {
-  kind: ConnectorActivityKind
-  detail?: string
-}
-
-/**
- * Read-only progress for a pending request, made from the status projection the sidebar already
- * publishes. Never settled into the ledger and absent from every terminal response.
- */
-export type ServiceBotProgress = {
-  phase: ServiceBotProgressPhase
-  activity?: ServiceBotProgressActivity
-  /** The turn's latest assistant prose, one line. */
-  preview?: string
-  /** When the current phase began; a client without it uses its own claim time. */
-  startedAt?: number
-  /** The server's clock when this projection was built. */
-  updatedAt: number
-}
-
-export type ServiceBotResult =
-  | { status: 'pending' | 'approval_pending'; progress?: ServiceBotProgress }
-  | { status: 'failed' | 'refused' }
-  /** Its turn was cut short only to take a newer request: terminal, never a reply and never retried. */
-  | { status: 'superseded' }
-  | { status: 'result_unavailable'; settled?: true }
-  | { status: 'done'; text: string }
-
-export type ServiceBotBackend = {
-  fingerprint(sessionId: string, text: string, images: readonly string[]): string
-  start(
-    execution: ServiceBotExecution,
-    text: string,
-    images: readonly string[],
-    authorized: () => boolean
-  ): Promise<'not_started' | void>
-  result(execution: ServiceBotExecution, signal?: AbortSignal): Promise<ServiceBotResult>
-  /** Whether a mapped native conversation can accept a new turn; absent means the layer cannot tell. */
-  sessionAcceptsTurn?(sessionId: string): Promise<boolean>
-  /** Sessions whose writer the host kept alive; null means the layer cannot tell (unknown). */
-  keptSessions?(): Promise<readonly string[] | null>
-  /** Delete the native conversation (not only its mapping); absent means this build cannot. */
-  deleteSession?(sessionId: string): Promise<'deleted' | 'not-found' | 'refused'>
-}
-
-type RequestBody = {
-  version: 1
-  clientRequestId: string
-  botId: string
-  sessionKey: string
-  text: string
-  /** Base64 image bytes, in the order the person sent them. */
-  images?: readonly string[]
-}
-
-const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
-
-function isImages(value: unknown): value is readonly string[] {
-  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_SERVICE_BOT_IMAGES) {
-    return false
-  }
-  let total = 0
-  for (const entry of value) {
-    // The request budget is checked on encoded bytes, then the real format is sniffed here so a
-    // request can never send the native chat a file it cannot show.
-    if (typeof entry !== 'string' || entry.length === 0 || !BASE64.test(entry)) {
-      return false
-    }
-    const bytes = Buffer.from(entry, 'base64')
-    if (!detectImageFileSignature(bytes)) {
-      return false
-    }
-    total += bytes.byteLength
-    if (total > MAX_SERVICE_BOT_IMAGE_BYTES) {
-      return false
-    }
-  }
-  return true
-}
-
-const ID = /^[a-zA-Z0-9_-]{1,128}$/
-const TOKEN = /^Bearer ([A-Za-z0-9_-]{43})$/
-const SHA256 = /^[a-f0-9]{64}$/
-const START_MS = 30_000
-/** A cold dsh start can exceed two minutes on a loaded host, so the default turn budget is 300s. */
-export const DEFAULT_SERVICE_BOT_FINISH_MS = 300_000
-const RETENTION_MS = 24 * 60 * 60 * 1_000
-const NATIVE_READ_MS = 1800
-const digest = (input: string) => createHash('sha256').update(input, 'utf8').digest('hex')
-
-/**
- * The service-bot turn budget (`finishBy = claim + this`). Operators raise it when a cold agent
- * start can take longer than the default; the listener's result read must be configured no lower.
- */
-export function serviceBotFinishMs(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env.ORCA_SERVICE_BOT_FINISH_MS
-  if (raw === undefined || raw === '') {
-    return DEFAULT_SERVICE_BOT_FINISH_MS
-  }
-  const parsed = Number(raw)
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new Error('ORCA_SERVICE_BOT_FINISH_MS must be a positive integer')
-  }
-  return parsed
-}
-
-function isRequestBody(value: unknown): value is RequestBody {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return false
-  }
-  const body = value as Partial<RequestBody>
-  const keys = Object.keys(body)
-  return (
-    (keys.length === 5 || (keys.length === 6 && body.images !== undefined)) &&
-    body.version === SERVICE_BOT_VERSION &&
-    typeof body.clientRequestId === 'string' &&
-    ID.test(body.clientRequestId) &&
-    typeof body.botId === 'string' &&
-    typeof body.sessionKey === 'string' &&
-    typeof body.text === 'string' &&
-    body.text.trim().length > 0 &&
-    Buffer.byteLength(body.text) <= MAX_SERVICE_BOT_TEXT_BYTES &&
-    (body.images === undefined || isImages(body.images))
-  )
-}
-
-type ResetBody = { version: 1; botId: string }
-
-function isResetBody(value: unknown): value is ResetBody {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return false
-  }
-  const body = value as Partial<ResetBody>
-  return (
-    Object.keys(body).length === 2 &&
-    body.version === SERVICE_BOT_VERSION &&
-    typeof body.botId === 'string' &&
-    ID.test(body.botId)
-  )
-}
-
-function sameGrant(
-  left: ServiceBotGrant | null,
-  right: Pick<ServiceBotGrant, 'principal' | 'botId' | 'sessionKey'>
-): boolean {
-  return (
-    left?.principal === right.principal &&
-    left.botId === right.botId &&
-    left.sessionKey === right.sessionKey
-  )
-}
-
-async function observeResult(backend: ServiceBotBackend, execution: ServiceBotExecution) {
-  const controller = new AbortController()
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    const timeout = new Promise<null>((resolve) => {
-      timer = setTimeout(() => {
-        controller.abort()
-        resolve(null)
-      }, NATIVE_READ_MS)
-    })
-    return await Promise.race([backend.result(execution, controller.signal), timeout])
-  } catch {
-    return null
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-const error = (
-  status: 'forbidden' | 'invalid' | 'conflict' | 'unknown' | 'expired' | 'busy' | 'unavailable'
-) => ({
-  version: SERVICE_BOT_VERSION,
-  status
-})
-const acceptance = ({ requestId, clientRequestId }: ServiceBotRow) => ({
-  version: SERVICE_BOT_VERSION,
-  status: 'accepted',
-  requestId,
-  clientRequestId
-})
-
-function projection(
-  row: ServiceBotRow,
-  status = row.status as ServiceBotRow['status'] | 'approval_pending',
-  progress?: ServiceBotProgress
-) {
-  const identity = {
-    version: SERVICE_BOT_VERSION,
-    requestId: row.requestId,
-    clientRequestId: row.clientRequestId,
-    botId: row.botId,
-    sessionKey: row.sessionKey
-  }
-  if (status === 'done' && row.text !== null) {
-    return {
-      ...identity,
-      status: 'done' as const,
-      turn: 'own' as const,
-      outcome: 'success' as const,
-      complete: true as const,
-      text: row.text
-    }
-  }
-  // Progress only rides a request that is still running: a settled row must never carry a stale one.
-  return {
-    ...identity,
-    status,
-    ...(progress !== undefined &&
-    row.status === 'pending' &&
-    (status === 'pending' || status === 'approval_pending')
-      ? { progress }
-      : {})
-  }
-}
+import { serviceBotSessions } from './service-bot-sessions'
+import {
+  SERVICE_BOT_VERSION,
+  MAX_SERVICE_BOT_TEXT_BYTES,
+  type ServiceBotAdmission,
+  type ServiceBotGrant,
+  type ServiceBotExecution,
+  type ClaimAdmission,
+  type ServiceBotBackend,
+  TOKEN,
+  SHA256,
+  START_MS,
+  RETENTION_MS,
+  digest,
+  serviceBotFinishMs,
+  isRequestBody,
+  isResetBody,
+  sameGrant,
+  observeResult,
+  error,
+  acceptance,
+  projection
+} from './service-bot-protocol'
+export {
+  SERVICE_BOT_VERSION,
+  MAX_SERVICE_BOT_TEXT_BYTES,
+  MAX_SERVICE_BOT_IMAGES,
+  MAX_SERVICE_BOT_IMAGE_BYTES,
+  MAX_SERVICE_BOT_BODY_BYTES,
+  type ServiceBotAdmission,
+  type ServiceBotGrant,
+  type ServiceBotExecution,
+  type ServiceBotProgressPhase,
+  type ServiceBotProgressActivity,
+  type ServiceBotProgress,
+  type ServiceBotResult,
+  type ServiceBotBackend,
+  DEFAULT_SERVICE_BOT_FINISH_MS,
+  serviceBotFinishMs
+} from './service-bot-protocol'
 
 export function serviceBotRequests(
   path: string,
@@ -270,78 +53,16 @@ export function serviceBotRequests(
 ) {
   const ledger = serviceBotLedger(path)
   const finishMs = serviceBotFinishMs()
-  const keptSessions = async (): Promise<readonly string[] | null> => {
-    try {
-      return backend.keptSessions ? await backend.keptSessions() : null
-    } catch {
-      // Unknown: never let a failed probe turn into "no kept writers".
-      return null
-    }
-  }
-  // Liveness, not "kept across a runtime replacement": a timed-out turn whose native conversation
-  // is still readable keeps its mapping so the next request steers into it instead of cold-starting.
-  // Unknown (no probe / probe failed) also keeps the mapping: only proved death retires it.
-  const sessionLive = async (sessionId: string): Promise<boolean | undefined> => {
-    if (!backend.sessionAcceptsTurn) {
-      return undefined
-    }
-    try {
-      return await backend.sessionAcceptsTurn(sessionId)
-    } catch {
-      return undefined
-    }
-  }
-  const listSessions = (grant: ServiceBotGrant) =>
-    ledger.execute<{ sessionId: string; createdAt: number }[]>({
-      kind: 'sessions',
-      principal: grant.principal,
-      botId: grant.botId
-    })
-  const forgetSession = (grant: ServiceBotGrant, sessionId: string) =>
-    ledger.execute<boolean>({
-      kind: 'forgetSession',
-      principal: grant.principal,
-      botId: grant.botId,
-      sessionId
-    })
-  const deleteNative = async (sessionId: string): Promise<'deleted' | 'not-found' | 'refused'> => {
-    if (!backend.deleteSession) return 'refused'
-    try {
-      return await backend.deleteSession(sessionId)
-    } catch {
-      return 'refused'
-    }
-  }
-  /** A newly mapped session must not push this bot past its five kept sessions. */
-  const ensureCapacityAfterCreate = async (
-    grant: ServiceBotGrant,
-    newSessionId: string
-  ): Promise<boolean> => {
-    const sessions = await listSessions(grant)
-    let remaining = Math.max(0, sessions.length - 5)
-    if (remaining === 0) return true
-    const ordered = [
-      ...sessions.filter((session) => session.sessionId !== newSessionId),
-      ...sessions.filter((session) => session.sessionId === newSessionId)
-    ]
-    for (const session of ordered) {
-      if (remaining === 0) break
-      if (session.sessionId === newSessionId) break
-      const outcome = await deleteNative(session.sessionId)
-      if (outcome !== 'deleted' && outcome !== 'not-found') {
-        // The new mapping was only just created; drop it so no sixth session is kept.
-        await forgetSession(grant, newSessionId)
-        return false
-      }
-      await forgetSession(grant, session.sessionId)
-      remaining -= 1
-    }
-    if (remaining > 0) {
-      await forgetSession(grant, newSessionId)
-      return false
-    }
-    return true
-  }
+  const {
+    read,
+    settle,
+    keptSessions,
+    sessionLive,
+    listSessions,
+    forgetSession,
+    deleteNative,
+    ensureCapacityAfterCreate
+  } = serviceBotSessions(ledger, backend, now)
   let closed = false
   let draining = false
   let resetting = false
@@ -365,34 +86,11 @@ export function serviceBotRequests(
       : null
   }
   function existing(row: ServiceBotRow | undefined, grant: ServiceBotGrant) {
-    if (!row || !sameGrant(grant, row)) return error('unknown')
+    if (!row || !sameGrant(grant, row)) {
+      return error('unknown')
+    }
     return row.expiresAt <= now() ? error('expired') : acceptance(row)
   }
-  const read = async (key: string) =>
-    ledger.execute<ServiceBotRow | undefined>({
-      kind: 'request',
-      key,
-      timestamp: now(),
-      keptSessions: await keptSessions()
-    })
-  const settle = async (
-    key: string,
-    status: Exclude<ServiceBotRow['status'], 'pending'>,
-    unlock: boolean,
-    text: string | null = null,
-    live?: boolean
-  ) =>
-    ledger.execute<ServiceBotRow>({
-      kind: 'settle',
-      key,
-      status,
-      unlock,
-      text,
-      live,
-      timestamp: now(),
-      keptSessions: await keptSessions()
-    })
-
   async function launch(
     row: ServiceBotRow,
     execution: ServiceBotExecution,
@@ -408,8 +106,9 @@ export function serviceBotRequests(
         from: 'claimed',
         to: 'starting'
       }))
-    )
+    ) {
       return
+    }
     if (!authorized()) {
       await settle(row.requestId, 'refused', true)
       return
@@ -438,25 +137,45 @@ export function serviceBotRequests(
     reconcile = false
   ) {
     const grant = authenticated(authorization)
-    if (!grant) return error('forbidden')
+    if (!grant) {
+      return error('forbidden')
+    }
     let row = await read(requestId)
     const authorized = () => sameGrant(authenticated(authorization), grant)
-    if (!authorized()) return error('forbidden')
-    if (!row || !sameGrant(grant, row)) return error('unknown')
-    if (!reconcile && row.expiresAt <= now()) return error('expired')
-    if (!row.locked || row.stage === 'claimed') return projection(row)
+    if (!authorized()) {
+      return error('forbidden')
+    }
+    if (!row || !sameGrant(grant, row)) {
+      return error('unknown')
+    }
+    if (!reconcile && row.expiresAt <= now()) {
+      return error('expired')
+    }
+    if (!row.locked || row.stage === 'claimed') {
+      return projection(row)
+    }
     if (row.status === 'pending' && now() >= row.finishBy) {
       row = await settle(requestId, 'timed_out', false, null, await sessionLive(row.sessionId))
-      if (!authorized()) return error('forbidden')
+      if (!authorized()) {
+        return error('forbidden')
+      }
     }
     const observed = await observeResult(backend, row)
-    if (!authorized()) return error('forbidden')
-    if (!reconcile && row.expiresAt <= now()) return error('expired')
+    if (!authorized()) {
+      return error('forbidden')
+    }
+    if (!reconcile && row.expiresAt <= now()) {
+      return error('expired')
+    }
     if (row.status === 'pending' && now() >= row.finishBy) {
       row = await settle(requestId, 'timed_out', false, null, await sessionLive(row.sessionId))
-      if (!authorized()) return error('forbidden')
+      if (!authorized()) {
+        return error('forbidden')
+      }
     }
-    if (!observed) return projection(row)
+    if (!observed) {
+      return projection(row)
+    }
     if (observed.status === 'pending' || observed.status === 'approval_pending') {
       return projection(
         row,
@@ -485,13 +204,22 @@ export function serviceBotRequests(
   }
 
   async function submitWork(authorization: string | undefined, body: unknown) {
-    if (draining) return error('unavailable')
-    if (resetting) return error('busy')
+    if (draining) {
+      return error('unavailable')
+    }
+    if (resetting) {
+      return error('busy')
+    }
     const grant = authenticated(authorization)
-    if (!grant) return error('forbidden')
-    if (!isRequestBody(body)) return error('invalid')
-    if (body.botId !== grant.botId || body.sessionKey !== grant.sessionKey)
+    if (!grant) {
       return error('forbidden')
+    }
+    if (!isRequestBody(body)) {
+      return error('invalid')
+    }
+    if (body.botId !== grant.botId || body.sessionKey !== grant.sessionKey) {
+      return error('forbidden')
+    }
     const { text, clientRequestId } = body
     const images = body.images ?? []
     const payloadDigest = digest(
@@ -602,40 +330,64 @@ export function serviceBotRequests(
     // step, so a full runtime answers `busy` (429) instead of starting another agent. A slow
     // reconcile of a blocked older turn stays outside that serialized section.
     const runClaim = async () => {
-      if (!turnAdmission) return { admitted: true as const, value: await claimWork() }
+      if (!turnAdmission) {
+        return { admitted: true as const, value: await claimWork() }
+      }
       return turnAdmission.run(claimWork)
     }
     let claimed = await runClaim()
     for (let recheck = 0; recheck < 3; recheck += 1) {
-      if (!claimed.admitted) break
+      if (!claimed.admitted) {
+        break
+      }
       const { claim } = claimed.value
-      if (!claim?.blocked || !sameGrant(authenticated(authorization), grant)) break
+      if (!claim?.blocked || !sameGrant(authenticated(authorization), grant)) {
+        break
+      }
       // A client may stop reading after its own deadline. Reconcile the old turn, which may
       // retire its conversation, then claim again in the final session.
       await readResult(authorization, claim.blocked, true)
-      if (!sameGrant(authenticated(authorization), grant)) break
+      if (!sameGrant(authenticated(authorization), grant)) {
+        break
+      }
       claimed = await runClaim()
     }
-    if (!claimed.admitted) return error('busy')
+    if (!claimed.admitted) {
+      return error('busy')
+    }
     const { claim: admission, execution, authorized } = claimed.value
-    if (!sameGrant(authenticated(authorization), grant)) return error('forbidden')
-    if (!admission || admission.retry || !execution) return error('busy')
+    if (!sameGrant(authenticated(authorization), grant)) {
+      return error('forbidden')
+    }
+    if (!admission || admission.retry || !execution) {
+      return error('busy')
+    }
     const { inserted, row } = admission
     if (inserted && row) {
       void launch(row, execution, text, images, authorized).catch(() => {
         // The stage and deadline remain durable if the ledger stops with the host.
       })
     }
-    if (!sameGrant(authenticated(authorization), grant)) return error('forbidden')
-    if (!row) return error('busy')
-    if (!sameGrant(grant, row)) return error('unknown')
-    if (row.digest !== payloadDigest) return error('conflict')
+    if (!sameGrant(authenticated(authorization), grant)) {
+      return error('forbidden')
+    }
+    if (!row) {
+      return error('busy')
+    }
+    if (!sameGrant(grant, row)) {
+      return error('unknown')
+    }
+    if (row.digest !== payloadDigest) {
+      return error('conflict')
+    }
     return existing(row, grant)
   }
 
   async function recoverWork(authorization: string | undefined, clientRequestId: string) {
     const grant = authenticated(authorization)
-    if (!grant) return error('forbidden')
+    if (!grant) {
+      return error('forbidden')
+    }
     const row = await ledger.execute<ServiceBotRow | undefined>({
       kind: 'client',
       principal: grant.principal,
@@ -649,11 +401,19 @@ export function serviceBotRequests(
   }
 
   async function resetWork(authorization: string | undefined, body: unknown) {
-    if (draining) return error('unavailable')
+    if (draining) {
+      return error('unavailable')
+    }
     const grant = authenticated(authorization)
-    if (!grant) return error('forbidden')
-    if (!isResetBody(body)) return error('invalid')
-    if (body.botId !== grant.botId) return error('forbidden')
+    if (!grant) {
+      return error('forbidden')
+    }
+    if (!isResetBody(body)) {
+      return error('invalid')
+    }
+    if (body.botId !== grant.botId) {
+      return error('forbidden')
+    }
     resetting = true
     try {
       const resolved = await ledger.execute<{
@@ -669,7 +429,9 @@ export function serviceBotRequests(
         timestamp: now(),
         keptSessions: await keptSessions()
       })
-      if (resolved.locked) return error('conflict')
+      if (resolved.locked) {
+        return error('conflict')
+      }
       // Reset itself does not create the next session; the next message will. Keep at most four
       // so that creation still lands within the five-session cap.
       const sessions = await listSessions(grant)
@@ -681,7 +443,9 @@ export function serviceBotRequests(
       ]
       let pruned = 0
       for (const session of ordered) {
-        if (remaining === 0) break
+        if (remaining === 0) {
+          break
+        }
         const outcome = await deleteNative(session.sessionId)
         if (outcome !== 'deleted' && outcome !== 'not-found') {
           // Abort without touching the current mapping; only older sessions already deleted
@@ -689,7 +453,9 @@ export function serviceBotRequests(
           return error('conflict')
         }
         await forgetSession(grant, session.sessionId)
-        if (session.sessionId === resolved.sessionId) currentDeleted = true
+        if (session.sessionId === resolved.sessionId) {
+          currentDeleted = true
+        }
         remaining -= 1
         pruned += 1
       }
@@ -702,7 +468,9 @@ export function serviceBotRequests(
           sessionId: resolved.sessionId,
           timestamp: now()
         })
-        if (!retired) return error('conflict')
+        if (!retired) {
+          return error('conflict')
+        }
       }
       return { version: SERVICE_BOT_VERSION, status: 'reset' as const, pruned }
     } finally {
