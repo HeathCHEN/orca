@@ -358,6 +358,7 @@ export function botStructuredSessionWiring(
           sessionId,
           turnContext.launchUpdate?.(sessionId, ...turn) ?? Promise.resolve(null)
         ),
+      botOfWorkspace: (workspaceId) => lookup.byHome(workspaceId)?.id ?? null,
       mentions,
       handedOver: (sessionId, message) => {
         deps.work.handedOver(sessionId, message)

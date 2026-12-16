@@ -65,10 +65,14 @@ export function createPluginHookRunner(context: PluginHookHostContext): PluginHo
         pluginHookParticipants(event, context).map((plugin) => [plugin.pluginKey, plugin])
       )
       const workers = new Map<string, PluginWorkerHandle>()
+      // A prompt hook may do local retrieval on slower hosts; operators can raise its budget
+      // without changing every hook's deadline. Unset keeps the published 2 s default.
+      const deadlineMs = event === 'agent.prompt.before' ? agentPromptHookDeadlineMs() : undefined
       return runPluginHookChain({
         event,
         payload,
         participants: [...participants.keys()],
+        ...(deadlineMs === undefined ? {} : { deadlineMs }),
         start: async (pluginKey) => {
           const plugin = participants.get(pluginKey)
           // Why recheck: an earlier hook may have outlived this plugin's removal or disablement.
@@ -105,6 +109,19 @@ export function createPluginHookRunner(context: PluginHookHostContext): PluginHo
       })
     }
   }
+}
+
+/** `ORCA_AGENT_PROMPT_HOOK_DEADLINE_MS`, clamped to 250 ms..30 s; undefined keeps the spec default. */
+function agentPromptHookDeadlineMs(): number | undefined {
+  const raw = process.env.ORCA_AGENT_PROMPT_HOOK_DEADLINE_MS
+  if (raw === undefined || raw.trim() === '') {
+    return undefined
+  }
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed)) {
+    return undefined
+  }
+  return Math.min(30_000, Math.max(250, Math.round(parsed)))
 }
 
 /** Points Orca's hook sites at this service's plugins, through the same path events take. */
