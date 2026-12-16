@@ -16,16 +16,8 @@ const storageMocks = vi.hoisted(() => ({
   })
 }))
 
-vi.mock('electron', () => ({
-  safeStorage: {
-    isEncryptionAvailable: () => storageMocks.available,
-    encryptString: storageMocks.encryptString,
-    decryptString: storageMocks.decryptString,
-    getSelectedStorageBackend: () => storageMocks.backend
-  }
-}))
-
 import { PLUGIN_STORAGE_TOTAL_MAX_BYTES } from '../../../shared/plugins/workers/plugin-host-api-storage-schemas'
+import { setSecretStore } from '../../../shared/secure-storage/secret-store'
 import { PluginSecretsStore } from './plugin-secrets-store'
 import { PluginKvStore } from './plugin-storage-store'
 
@@ -50,6 +42,16 @@ beforeEach(() => {
       throw new Error('wrong key or corrupt ciphertext')
     }
     return text.slice('encrypted:'.length)
+  })
+  setSecretStore({
+    isEncryptionAvailable: () => storageMocks.available,
+    encryptString: storageMocks.encryptString,
+    decryptString: storageMocks.decryptString,
+    describeProtectionGap: () => null,
+    describeSealing: () =>
+      storageMocks.available
+        ? { kind: 'os-keychain' }
+        : { kind: 'none', reason: 'test keyring unavailable' }
   })
 })
 

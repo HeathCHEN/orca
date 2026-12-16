@@ -88,6 +88,14 @@ export async function attachOrcadRuntimeServices(args: {
   const { watchRemovedRuntimeEnvironmentTransports } =
     await import('../../runtime/environments/catalog/runtime-environment-removed-transports')
   registerCleanup(watchRemovedRuntimeEnvironmentTransports(userDataPath))
+  // Generic prompt hook seam: reusable PluginService + agent.prompt.before runner on pure Node.
+  const { installOrcadPluginHost } = await import('./orcad-plugin-host')
+  await installOrcadPluginHost({
+    runtime,
+    store,
+    userDataPath,
+    registerCleanup
+  })
   return relay
 }
 
