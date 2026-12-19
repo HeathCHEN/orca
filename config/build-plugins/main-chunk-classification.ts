@@ -8,6 +8,7 @@ import {
   classifyMainLazyChunk,
   classifyPackedBackendLazyChunk,
   normalizeModulePath,
+  PACKED_BACKEND_LAZY_CHUNK_PREFIX,
   PACKED_LAZY_CHUNK_PREFIX,
   UNPACKED_CHUNK_PREFIX
 } from './main-chunk-entry-groups'
@@ -77,6 +78,10 @@ export function classifyMainBuildModule(
   const isMainStatic = sets.rawMainStaticIds.has(id)
   const isDesktopStatic = isDesktopStartupStatic(id, sets)
   const normalizedId = normalizeModulePath(id)
+  // Dynamically imported from backend orcad attachments; keep its plugin imports out of packed-backend-runtime.
+  if (normalizedId.endsWith('/src/main/orcad/host-runtime/orcad-plugin-host.ts')) {
+    return `${PACKED_BACKEND_LAZY_CHUNK_PREFIX}plugins`
+  }
   if (
     sets.workerCoreIds.has(id) ||
     // The page metadata worker needs only this leaf; in worker-watchdog it loads the redaction code too.
